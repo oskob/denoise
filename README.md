@@ -7,6 +7,14 @@ It uses classical signal processing, not AI.
 
 *Simplified illustration of the main window in Prepare Noise Profile mode.*
 
+## Example
+
+![Original and denoised frame, alternating](docs/gh5-before-after.png)
+
+Tested on footage from a **Panasonic GH5**: 10-bit 4:2:2 **HLG** (BT.2020), UHD 3840×2160 at 29.97p, H.264 Long GOP at 150 Mbps,
+**ISO 1250**, 1/80 s, f/1.7 (LUMIX G 25 mm f/1.7), in-camera noise reduction at its default (0). The frames alternate
+between the original and the denoised result. Crop of a full frame.
+
 ## Build & run
 
 ```bash
