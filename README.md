@@ -3,6 +3,10 @@
 A native macOS (Metal) video noise reducer built on **noise profiling**, in the spirit of Neat Video.
 It uses classical signal processing, not AI.
 
+![Denoise: profiling a flat sky area, with the Profile Assist strip, timeline with in/out range, and the preset drawer](docs/ui.svg)
+
+*Simplified illustration of the main window in Prepare Noise Profile mode.*
+
 ## Build & run
 
 ```bash
