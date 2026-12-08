@@ -142,6 +142,8 @@ struct RGBParams {
 }
 struct BlurParams { var w, h: Int32; var mixw: Float }
 struct SharpParams { var w, h: Int32; var amount, thresh: Float }
+struct DetailParams { var w, h: Int32; var amount, sigma2, lo, hi: Float }
+struct GrainParams { var w, h: Int32; var fine, coarse: Float }
 struct MEParams { var w, h, bw, bh, searchR, hasParent, pw, ph: Int32; var lambda: Float }
 struct MatchParams {
     var w, h, step, gw, gh, nFrames, center, R: Int32
@@ -159,4 +161,10 @@ struct FilterParams {
     var csx, csy, isChroma, refineR: Int32
     var lambdaHard, spatialMult, temporalMult: Float
     var lumaW, lumaH: Int32
+    var nSpatial: Int32 = 0
+    var nAggregate: Int32 = 0
+}
+struct SpatialMatchParams {
+    var w, h, step, gw, gh, center, planeSize, R, K, usePilot, minDist, cstride: Int32
+    var thrMul, thrAbs, psdMean, pilotNoise, relTol: Float
 }

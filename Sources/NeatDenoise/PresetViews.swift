@@ -1,44 +1,79 @@
 import SwiftUI
 import DenoiseCore
 
-/// Preset drawer: favorites (kept forever) and the 10 most recent builds. Click a row to use it.
-struct PresetDrawer: View {
+/// Preset pane (left side of the window): one folder per camera model, favorites first in each, then by ISO.
+/// Favorites are kept forever, of the others the 10 most recent builds. Click a row to use it.
+struct PresetPane: View {
     @Bindable var model: AppModel
-    @AppStorage("presetDrawerOpen") private var open = true
     @State private var renaming: UUID?
     @State private var draft = ""
     @State private var confirmDelete: Preset?
     @FocusState private var nameFocused: Bool
+    /// Collapsed camera folders (remembered).
+    @AppStorage("presetFoldersCollapsed") private var collapsedRaw = ""
+
+    static let unknownCamera = "Unknown camera"
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(spacing: 0) {
             HStack(spacing: 6) {
-                Button { withAnimation(.easeOut(duration: 0.15)) { open.toggle() } } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "chevron.right").font(.caption2.weight(.bold))
-                            .rotationEffect(.degrees(open ? 90 : 0))
-                        SectionHeader(title: "Presets")
-                        if !model.presets.presets.isEmpty {
-                            Text("\(model.presets.presets.count)").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                        }
-                    }
-                    .contentShape(Rectangle())
+                SectionHeader(title: "Presets")
+                if !model.presets.presets.isEmpty {
+                    Text("\(model.presets.presets.count)").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
                 Spacer()
                 Button("Import…") { model.loadProfile() }.controlSize(.small)
                     .help("Load a profile file (.nprofile.json) and add it to the presets")
             }
-            if open { content }
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) { content }
+                    .padding(10)
+            }
         }
+        .background(Color(nsColor: .windowBackgroundColor))
         .confirmationDialog("Delete the favorite “\(confirmDelete?.name ?? "")”?", isPresented: Binding(get: { confirmDelete != nil }, set: { if !$0 { confirmDelete = nil } })) {
             Button("Delete", role: .destructive) { if let p = confirmDelete { model.deletePreset(p.id) }; confirmDelete = nil }
         } message: { Text("Favorites are otherwise kept forever. This cannot be undone.") }
     }
 
+    private var collapsed: Set<String> {
+        get { Set(collapsedRaw.split(separator: "\n").map(String.init)) }
+    }
+    private func setCollapsed(_ cam: String, _ c: Bool) {
+        var s = collapsed
+        if c { s.insert(cam) } else { s.remove(cam) }
+        collapsedRaw = s.sorted().joined(separator: "\n")
+    }
+
+    /// Camera folders: the open clip's camera first, then alphabetical; unknown last.
+    private var folders: [(camera: String, presets: [Preset])] {
+        let groups = Dictionary(grouping: model.presets.presets) { $0.capture?.camera ?? Self.unknownCamera }
+        let current = model.source?.capture.camera
+        let names = groups.keys.sorted { a, b in
+            if a == current { return true }
+            if b == current { return false }
+            if a == Self.unknownCamera { return false }
+            if b == Self.unknownCamera { return true }
+            return a.localizedStandardCompare(b) == .orderedAscending
+        }
+        return names.map { cam in
+            (cam, groups[cam]!.sorted { x, y in
+                if x.favorite != y.favorite { return x.favorite }
+                let ix = x.capture?.iso ?? Int.max, iy = y.capture?.iso ?? Int.max
+                return ix != iy ? ix < iy : x.created > y.created
+            })
+        }
+    }
+
     @ViewBuilder private var content: some View {
         let store = model.presets
         let matches = Set(model.matchingPresets.map(\.id))
+        if (model.source as? StillSource)?.rawData == true {
+            Label("RAW data mode: the profile comes from the sensor noise model; presets are not used.", systemImage: "camera.aperture")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
         if let best = model.matchingPresets.first, best.id != model.activePresetID, model.source != nil {
             HStack(spacing: 6) {
                 Image(systemName: "camera.badge.ellipsis").foregroundStyle(.green)
@@ -68,16 +103,31 @@ struct PresetDrawer: View {
             .background(RoundedRectangle(cornerRadius: 6).fill(Color.orange.opacity(0.10)))
         }
         if store.presets.isEmpty {
-            Text("Every profile you build is saved here automatically, named after the camera and ISO from the clip. Star a preset to keep it; otherwise the 10 most recent are kept.")
+            Text("Every profile you build is saved here automatically, in a folder for the camera, named after the camera and ISO. Star a preset to keep it; otherwise the 10 most recent are kept.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
-        if !store.favorites.isEmpty {
-            Label("Favorites", systemImage: "star.fill").font(.caption).foregroundStyle(.secondary)
-            ForEach(store.favorites) { row($0, match: matches.contains($0.id)) }
-        }
-        if !store.recent.isEmpty {
-            Text("Recent (last \(PresetStore.recentLimit))").font(.caption).foregroundStyle(.secondary)
-            ForEach(store.recent) { row($0, match: matches.contains($0.id)) }
+        ForEach(folders, id: \.camera) { f in
+            let open = !collapsed.contains(f.camera)
+            VStack(alignment: .leading, spacing: 4) {
+                Button { withAnimation(.easeOut(duration: 0.15)) { setCollapsed(f.camera, open) } } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "chevron.right").font(.caption2.weight(.bold))
+                            .rotationEffect(.degrees(open ? 90 : 0)).frame(width: 10)
+                        Image(systemName: open ? "folder.fill" : "folder").foregroundStyle(.secondary)
+                        Text(f.camera).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                        if f.camera == model.source?.capture.camera {
+                            Image(systemName: "camera.fill").font(.caption2).foregroundStyle(.green).help("Camera of the open file")
+                        }
+                        Spacer()
+                        Text("\(f.presets.count)").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                if open {
+                    ForEach(f.presets) { row($0, match: matches.contains($0.id)).padding(.leading, 12) }
+                }
+            }
         }
     }
 

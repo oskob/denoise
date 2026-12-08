@@ -112,19 +112,34 @@ public struct FilterSettings: Codable, Equatable, Sendable {
     // Spatial
     public var spatialEnabled = true
     /// Noise level multipliers (1 = profile) per band [High, Mid, Low, VeryLow, UltraLow].
-    public var lumaLevels: [Float] = [1, 1, 1, 1, 1]
-    public var chromaLevels: [Float] = [1, 1, 1, 1, 1]
+    // coarse bands a little stronger: their residual noise is what reads as mottle (measured: about 3× less
+    // residual noise at 15–30 px with 1.5 / 2 / 2.5, nothing visible lost)
+    public static let defaultLevels: [Float] = [1, 1, 1.5, 2, 2.5]
+    public var lumaLevels: [Float] = FilterSettings.defaultLevels
+    public var chromaLevels: [Float] = FilterSettings.defaultLevels
     /// Noise reduction amount (0...1); lower keeps some of the original noise.
     public var lumaAmount: Float = 1.0
     public var chromaAmount: Float = 1.0
     public var sharpen: Float = 0.0
+    /// Detail recovery (0...1): puts back structured detail (edges, lines, texture) from what the filter removed.
+    public var detail: Float = 0.0
 
     // General
     public var quality: FilterQuality = .high
     public var scales = 4
+    /// Similar patches from the same frame added to every group (BM3D-style non-local grouping),
+    /// -1 = automatic: 8 (Best: 15) for a single image, which has no temporal neighbours; none otherwise.
+    public var similarBlocks = -1
     public var twoPass = true
 
     public init() {}
 
     public var effectiveRadius: Int { temporalEnabled ? max(0, min(5, temporalRadius)) : 0 }
+
+    /// The settings that need the filter to run again (amount and sharpening are applied afterwards).
+    public var filterKey: FilterSettings {
+        var s = self
+        s.lumaAmount = 1; s.chromaAmount = 1; s.sharpen = 0; s.detail = 0
+        return s
+    }
 }

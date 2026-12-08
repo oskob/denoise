@@ -22,7 +22,7 @@ struct NeatDenoiseApp: App {
         .windowToolbarStyle(.unified)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("Open Video…") { model.openPanel() }.keyboardShortcut("o")
+                Button("Open…") { model.openPanel() }.keyboardShortcut("o")
             }
             CommandGroup(after: .newItem) {
                 Divider()
@@ -64,6 +64,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        if let u = urls.first { Task { @MainActor in self.model?.open(url: u) } }
+        if !urls.isEmpty { Task { @MainActor in self.model?.open(urls: urls) } }
     }
 }

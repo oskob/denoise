@@ -173,7 +173,8 @@ public final class DenoiseEngine {
         let c = window[center]
         let S = c.scales.count
         let nF = window.count
-        let step = settings.quality.step
+        // non-local grouping aggregates every group member, so a sparser reference grid suffices
+        let step = nonLocalBlocks(nFrames: window.count) > 0 ? max(settings.quality.step, nonLocalPatchStep) : settings.quality.step
         let mvW = c.mvW, mvH = c.mvH
         var results: [[Plane]] = []
 
@@ -248,6 +249,24 @@ public final class DenoiseEngine {
             enc.setBytes(&mp, length: MemoryLayout<MatchParams>.size, index: 5)
             gpu.dispatchGroups(enc, "match_patches", gw: gw, gh: gh, maxFrames: nF)
 
+            // --- same-frame similar patches (non-local grouping)
+            let K = min(nonLocalBlocks(nFrames: nF), 16 - nF)
+            let smatches = scratchBuffer("smatch\(s)", bytes: max(1, gw * gh * K) * 8)
+            if K > 0 {
+                var sp = SpatialMatchParams(w: Int32(w), h: Int32(h), step: Int32(step), gw: Int32(gw), gh: Int32(gh),
+                                            center: Int32(center), planeSize: Int32(w * h), R: Int32(nonLocalRadius), K: Int32(K),
+                                            usePilot: pilots == nil ? 0 : 1, minDist: Int32(nonLocalMinDist), cstride: Int32(nonLocalStride),
+                                            thrMul: pass == 1 ? nonLocalThr1 : nonLocalThr2, thrAbs: pass == 1 ? 1e-6 : 2e-7,
+                                            psdMean: profGPU.psdMean[s][0], pilotNoise: 0.15, relTol: nonLocalRelTol)
+                enc.setBuffer(stacks[0], offset: 0, index: 0)
+                enc.setBuffer(pstacks[0], offset: 0, index: 1)
+                enc.setBuffer(profGPU.gain[0], offset: 0, index: 2)
+                enc.setBuffer(smatches, offset: 0, index: 3)
+                enc.setBytes(&sp, length: MemoryLayout<SpatialMatchParams>.size, index: 4)
+                enc.setComputePipelineState(gpu.pipeline("match_spatial"))
+                enc.dispatchThreadgroups(MTLSize(width: gw, height: gh, depth: 1), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
+            }
+
             // --- 3D filtering per plane
             var outPlanes: [Plane] = []
             let spatial: Float = settings.spatialEnabled ? 1.0 : 0.0
@@ -267,7 +286,7 @@ public final class DenoiseEngine {
                                       mw: Int32(w), mh: Int32(h), csx: Int32(csx), csy: Int32(csy),
                                       isChroma: isC ? 1 : 0, refineR: (isC && chromaRefine) ? 1 : 0,
                                       lambdaHard: 2.7, spatialMult: spatial, temporalMult: temporal,
-                                      lumaW: Int32(w), lumaH: Int32(h))
+                                      lumaW: Int32(w), lumaH: Int32(h), nSpatial: Int32(K), nAggregate: Int32(min(K, nonLocalAggregateCount)))
                 enc.setBuffer(stacks[p], offset: 0, index: 0)
                 enc.setBuffer(pstacks[p], offset: 0, index: 1)
                 enc.setBuffer(matches, offset: 0, index: 2)
@@ -280,7 +299,8 @@ public final class DenoiseEngine {
                 enc.setBuffer(acc, offset: 0, index: 9)
                 enc.setBuffer(acc, offset: n, index: 10)
                 enc.setBytes(&fp, length: MemoryLayout<FilterParams>.size, index: 11)
-                gpu.dispatchGroups(enc, "filter3d", gw: pgw, gh: pgh, maxFrames: nF)
+                enc.setBuffer(smatches, offset: 0, index: 12)
+                gpu.dispatchGroups(enc, "filter3d", gw: pgw, gh: pgh, maxFrames: nF + K)
 
                 let out = Plane(w: pl.w, h: pl.h, gpu: gpu)
                 var cnt = UInt32(pl.count)
@@ -328,10 +348,36 @@ public final class DenoiseEngine {
     var relTol: Float = 0.02
     /// Band-limiting of the coarse-scale correction during multiscale fusion.
     var fusionBlur: Float = 1.0
+    /// Non-local grouping: search radius (pixels at each scale) and match thresholds (x noise variance).
+    var nonLocalRadius = Int(ProcessInfo.processInfo.environment["DN_NLR"] ?? "") ?? 18
+    var nonLocalThr1 = Float(ProcessInfo.processInfo.environment["DN_NLT1"] ?? "") ?? 3.0
+    var nonLocalThr2 = Float(ProcessInfo.processInfo.environment["DN_NLT2"] ?? "") ?? 1.0
+    var nonLocalStride = Int(ProcessInfo.processInfo.environment["DN_NLS"] ?? "") ?? 3
+    var nonLocalPatchStep = Int(ProcessInfo.processInfo.environment["DN_NLSTEP"] ?? "") ?? 3
+    var nonLocalMinDist = Int(ProcessInfo.processInfo.environment["DN_NLMIN"] ?? "") ?? 6
+    var nonLocalRelTol = Float(ProcessInfo.processInfo.environment["DN_NLREL"] ?? "") ?? 0.1
+
+    /// Number of same-frame similar patches per group.
+    func nonLocalBlocks(nFrames: Int) -> Int {
+        if let e = ProcessInfo.processInfo.environment["DN_NLK"], let k = Int(e) { return k }
+        if settings.similarBlocks >= 0 { return settings.similarBlocks }
+        // Only without temporal neighbours: with them, mixing in same-frame patches measured worse
+        // (synthetic test, radius 1 and 2: -0.4 to -0.5 dB luma).
+        guard nFrames == 1 else { return 0 }
+        return settings.quality == .best ? 15 : 8
+    }
+
+    /// How many same-frame group members are written back besides the reference patch.
+    /// 3 of 8 is within 0.1 dB of writing back all 15 at about a quarter of the time.
+    var nonLocalAggregateCount: Int {
+        if let e = ProcessInfo.processInfo.environment["DN_NLAGG"], let k = Int(e) { return k }
+        return settings.quality == .best ? 16 : 3
+    }
     /// Print GPU timings / match acceptance (debug).
     var debugStats = ProcessInfo.processInfo.environment["DN_STATS"] != nil
 
-    func fuse(filtered: [[Plane]], noisy: [[Plane]]) -> YCbCrFrame {
+    /// Multiscale fusion of the filtered scales (before amount / sharpening).
+    func fuseScales(filtered: [[Plane]]) -> [Plane] {
         let S = filtered.count
         let cb = gpu.queue.makeCommandBuffer()!
         let enc = cb.makeComputeCommandEncoder()!
@@ -374,27 +420,100 @@ public final class DenoiseEngine {
                     final = o
                 }
             }
-            // amount: blend with the original
+            outPlanes.append(final)
+        }
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+        return outPlanes
+    }
+
+    func fuse(filtered: [[Plane]], noisy: [[Plane]]) -> YCbCrFrame {
+        finish(fused: fuseScales(filtered: filtered), noisy: noisy[0], settings: settings)
+    }
+
+    /// Final steps that do not need the filter to run again: blend with the original (amount)
+    /// and noise-aware sharpening. Cheap, so slider changes can be applied to a cached result.
+    public func finish(fused: [Plane], noisy: [Plane], settings: FilterSettings) -> YCbCrFrame {
+        finish(fused: fused, noisy: noisy, settings: settings, sigma2: profile.psd[0][0].reduce(0, +) / 64, gain: profGPU.gain[0])
+    }
+
+    /// Finishing for an image whose noise is described by a measured luma noise variance per brightness
+    /// (64 bins over 0...1) instead of the profile: developed RAW-data results, where amount, detail and
+    /// sharpening must work on the full-resolution developed image, not on the half-resolution mosaic domain.
+    public func finish(fused: [Plane], noisy: [Plane], settings: FilterSettings, noiseVariance lut: [Float]) -> YCbCrFrame {
+        let ref = max(lut.sorted()[lut.count / 2], 1e-12)
+        let g = lut.map { max($0, 1e-12) / ref }
+        let buf = gpu.device.makeBuffer(bytes: g, length: g.count * 4, options: .storageModeShared)!
+        return finish(fused: fused, noisy: noisy, settings: settings, sigma2: ref, gain: buf)
+    }
+
+    /// Luma noise variance per brightness (64 bins) from a noisy image and its denoised version: the
+    /// median of the squared difference per bin of the denoised brightness (robust to lost detail),
+    /// gaps filled from neighbours.
+    public static func noiseVariance(noisy: Plane, denoised: Plane) -> [Float] {
+        let n = NoiseProfile.lutSize
+        var bins = [[Float]](repeating: [], count: n)
+        let N = noisy.ptr, D = denoised.ptr
+        let count = min(noisy.count, denoised.count)
+        var i = 0
+        while i < count {
+            let d = N[i] - D[i]
+            let b = min(n - 1, max(0, Int((D[i] * Float(n - 1)).rounded())))
+            bins[b].append(d * d)
+            i += 3
+        }
+        var v = [Float](repeating: -1, count: n)
+        for b in 0..<n where bins[b].count >= 50 {
+            var a = bins[b]
+            let k = a.count / 2
+            a.withUnsafeMutableBufferPointer { p in _ = p.partitionedMedian(k) }
+            v[b] = a[k] / 0.455   // median of chi-square(1)
+        }
+        // fill gaps: nearest measured bin
+        let known = (0..<n).filter { v[$0] >= 0 }
+        guard !known.isEmpty else { return [Float](repeating: 1e-6, count: n) }
+        for b in 0..<n where v[b] < 0 {
+            let nb = known.min { abs($0 - b) < abs($1 - b) }!
+            v[b] = v[nb]
+        }
+        return v
+    }
+
+    private func finish(fused: [Plane], noisy: [Plane], settings: FilterSettings, sigma2: Float, gain: MTLBuffer) -> YCbCrFrame {
+        let cb = gpu.queue.makeCommandBuffer()!
+        let enc = cb.makeComputeCommandEncoder()!
+        var outPlanes: [Plane] = []
+        for p in 0..<3 {
+            var final = fused[p]
+            if p == 0 && settings.detail > 0.001 {
+                final = recoverDetail(enc, filtered: final, noisy: noisy[0], amount: settings.detail, sigma2: sigma2, gain: gain)
+            }
             let amount = p == 0 ? settings.lumaAmount : settings.chromaAmount
             if amount < 0.999 {
+                // keep fine grain; the coarse part of the noise (mottle) comes back much less (see grain_mix)
                 let o = Plane(w: final.w, h: final.h, gpu: gpu)
-                var cnt = UInt32(o.count)
-                var t = max(0, min(1, amount))
-                enc.setBuffer(noisy[0][p].buffer, offset: 0, index: 0)
+                let w = Self.grainWeights(amount)
+                var gp = GrainParams(w: Int32(o.w), h: Int32(o.h), fine: w.fine, coarse: w.coarse)
+                enc.setBuffer(noisy[p].buffer, offset: 0, index: 0)
                 enc.setBuffer(final.buffer, offset: 0, index: 1)
                 enc.setBuffer(o.buffer, offset: 0, index: 2)
-                enc.setBytes(&cnt, length: 4, index: 3)
-                enc.setBytes(&t, length: 4, index: 4)
-                gpu.dispatch1D(enc, "blend", n: o.count)
+                enc.setBytes(&gp, length: MemoryLayout<GrainParams>.size, index: 3)
+                gpu.dispatch2D(enc, "grain_mix", w: o.w, h: o.h)
                 final = o
             }
             if p == 0 && settings.sharpen > 0.001 {
                 let o = Plane(w: final.w, h: final.h, gpu: gpu)
-                var sp = SharpParams(w: Int32(o.w), h: Int32(o.h), amount: settings.sharpen * 1.5,
-                                     thresh: profile.sigma(plane: 0) * 1.0)
+                // Threshold at the noise left after filtering (a fraction of the profiled noise, plus whatever
+                // the amount slider brought back; follows brightness through the gain curve), not at the
+                // original noise: almost all real detail is below the original noise level after denoising,
+                // so that would sharpen nothing.
+                var sp = SharpParams(w: Int32(o.w), h: Int32(o.h), amount: settings.sharpen * sharpenGain,
+                                     thresh: sigma2.squareRoot() * (sharpenThreshold + (1 - max(0, min(1, amount)))))
                 enc.setBuffer(final.buffer, offset: 0, index: 0)
                 enc.setBuffer(o.buffer, offset: 0, index: 1)
                 enc.setBytes(&sp, length: MemoryLayout<SharpParams>.size, index: 2)
+                enc.setBuffer(gain, offset: 0, index: 3)
                 gpu.dispatch2D(enc, "sharpen", w: o.w, h: o.h)
                 final = o
             }
@@ -403,10 +522,41 @@ public final class DenoiseEngine {
         enc.endEncoding()
         cb.commit()
         cb.waitUntilCompleted()
-        let csx = (noisy[0][0].w + noisy[0][1].w - 1) / noisy[0][1].w
-        let csy = (noisy[0][0].h + noisy[0][1].h - 1) / noisy[0][1].h
+        let csx = (noisy[0].w + noisy[1].w - 1) / noisy[1].w
+        let csy = (noisy[0].h + noisy[1].h - 1) / noisy[1].h
         return YCbCrFrame(planes: outPlanes, csx: csx, csy: csy)
     }
+    /// Weights of the fine (< ~1 px) and coarse parts of the removed noise for an amount: 1 - a and (1 - a)³,
+    /// so 0 % is the original and e.g. 70 % keeps 30 % of the fine grain but under 3 % of the blotches.
+    public static func grainWeights(_ amount: Float) -> (fine: Float, coarse: Float) {
+        let k = 1 - max(0, min(1, amount))
+        return (k, k * k * k)
+    }
+
+    // MARK: - Detail recovery
+
+    /// Detail recovery: at 100% this fraction of the removed component returns in full texture; texture is
+    /// the filtered image's local high-pass energy relative to the noise, faded in between `lo` and `hi`.
+    var detailGain = Float(ProcessInfo.processInfo.environment["DN_DRK"] ?? "") ?? 0.7
+    var detailLo = Float(ProcessInfo.processInfo.environment["DN_DRLO"] ?? "") ?? 0.02
+    var detailHi = Float(ProcessInfo.processInfo.environment["DN_DRHI"] ?? "") ?? 0.2
+
+    func recoverDetail(_ enc: MTLComputeCommandEncoder, filtered F: Plane, noisy N: Plane, amount: Float, sigma2: Float, gain: MTLBuffer) -> Plane {
+        let out = Plane(w: F.w, h: F.h, gpu: gpu)
+        var dp = DetailParams(w: Int32(F.w), h: Int32(F.h), amount: max(0, min(1, amount)) * detailGain,
+                              sigma2: sigma2, lo: detailLo, hi: detailHi)
+        enc.setBuffer(F.buffer, offset: 0, index: 0)
+        enc.setBuffer(N.buffer, offset: 0, index: 1)
+        enc.setBuffer(gain, offset: 0, index: 2)
+        enc.setBuffer(out.buffer, offset: 0, index: 3)
+        enc.setBytes(&dp, length: MemoryLayout<DetailParams>.size, index: 4)
+        gpu.dispatch2D(enc, "detail_recover", w: F.w, h: F.h)
+        return out
+    }
+
+    /// Sharpening: 100% adds this much of the fine detail; threshold as a fraction of the profiled noise.
+    var sharpenGain = Float(ProcessInfo.processInfo.environment["DN_SHG"] ?? "") ?? 3.0
+    var sharpenThreshold = Float(ProcessInfo.processInfo.environment["DN_SHT"] ?? "") ?? 0.15
 }
 
 /// Drives the engine over a sequence with a sliding temporal window.
@@ -475,9 +625,41 @@ public final class TemporalProcessor {
         return engine.fuse(filtered: filtered, noisy: frames[c].scales)
     }
 
+    /// The fused filter result before amount / sharpening, and the noisy frame at scale 0.
+    /// `engine.finish` turns it into the output for any amount/sharpen settings.
+    public func fused(_ t: Int) throws -> (fused: [Plane], noisy: [Plane]) {
+        let r = engine.settings.effectiveRadius
+        let keepLo = t - 2 * r - 1, keepHi = t + 2 * r + 1
+        prepared = prepared.filter { $0.key >= keepLo && $0.key <= keepHi }
+        basics = basics.filter { $0.key >= t - r - 1 && $0.key <= t + r + 1 }
+        let (frames, c) = try window(t)
+        let filtered = engine.settings.twoPass
+            ? engine.runPass(pass: 2, window: frames, center: c, pilots: try windowRange(t).map { try basic($0) })
+            : engine.runPass(pass: 1, window: frames, center: c, pilots: nil)
+        return (engine.fuseScales(filtered: filtered), frames[c].scales[0])
+    }
+
     /// Filtered output at a single scale with no fusion (for diagnostics).
     public func noisyFrame(_ t: Int) throws -> YCbCrFrame {
         let p = try preparedFrame(t)
         return YCbCrFrame(planes: p.scales[0], csx: 1, csy: 1)
+    }
+}
+
+extension UnsafeMutableBufferPointer where Element == Float {
+    /// Quickselect: moves the k-th smallest element to index k.
+    mutating func partitionedMedian(_ k: Int) -> Float {
+        var lo = 0, hi = count - 1
+        while lo < hi {
+            let pivot = self[(lo + hi) / 2]
+            var i = lo, j = hi
+            while i <= j {
+                while self[i] < pivot { i += 1 }
+                while self[j] > pivot { j -= 1 }
+                if i <= j { swapAt(i, j); i += 1; j -= 1 }
+            }
+            if k <= j { hi = j } else if k >= i { lo = i } else { break }
+        }
+        return self[k]
     }
 }

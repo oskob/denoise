@@ -5,8 +5,15 @@ import DenoiseCore
 struct ContentView: View {
     @Bindable var model: AppModel
 
+    @AppStorage("presetPaneOpen") private var presetPaneOpen = true
+
     var body: some View {
         HStack(spacing: 0) {
+            if presetPaneOpen {
+                PresetPane(model: model)
+                    .frame(width: 270)
+                Divider()
+            }
             VStack(spacing: 0) {
                 CanvasRepresentable(model: model)
                     .frame(minWidth: 500, minHeight: 300)
@@ -21,10 +28,16 @@ struct ContentView: View {
             Sidebar(model: model)
                 .frame(width: 330)
         }
+        .navigationTitle(model.windowTitle)
+        .navigationSubtitle(model.windowSubtitle)
         .toolbar {
             ToolbarItem(placement: .navigation) {
+                Button { withAnimation(.easeOut(duration: 0.15)) { presetPaneOpen.toggle() } } label: { Label("Presets", systemImage: "sidebar.left") }
+                    .help(presetPaneOpen ? "Hide presets" : "Show presets")
+            }
+            ToolbarItem(placement: .navigation) {
                 Button { model.openPanel() } label: { Label("Open", systemImage: "folder") }
-                    .help("Open a video file (⌘O)")
+                    .help("Open a video, a photo (RAW, TIFF, JPEG, HEIC) or several photos of a burst (⌘O)")
             }
             ToolbarItem(placement: .principal) {
                 Picker("Mode", selection: $model.mode) {
@@ -57,15 +70,90 @@ struct ContentView: View {
 struct Sidebar: View {
     @Bindable var model: AppModel
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                if model.mode == .profile { ProfilePanel(model: model) } else { FilterPanel(model: model) }
-                Spacer(minLength: 0)
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if model.mode == .profile { ProfilePanel(model: model) } else { FilterPanel(model: model) }
+                    Spacer(minLength: 0)
+                }
+                .padding(14)
             }
-            .padding(14)
+            if model.source != nil {
+                Divider()
+                ExportPanel(model: model).padding(14)
+            }
         }
         .background(Color(nsColor: .windowBackgroundColor))
     }
+}
+
+/// Small "?" button that shows an explanation in a popover.
+struct HelpButton: View {
+    let title: String
+    let text: String
+    @State private var shown = false
+    var body: some View {
+        Button { shown.toggle() } label: {
+            Image(systemName: "questionmark.circle").foregroundStyle(.secondary)
+        }
+        .buttonStyle(.plain)
+        .help("What does \(title.lowercased()) do?")
+        .popover(isPresented: $shown, arrowEdge: .leading) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(title).font(.headline)
+                Text(.init(text)).font(.callout).fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(14)
+            .frame(width: 340)
+        }
+    }
+}
+
+enum HelpText {
+    static let neural = """
+An extra, optional step for photos: an AI model (a one-step diffusion restorer, HYPIR) looks at the **denoised** image and redraws fine detail the noise hid: hair strands, eyelashes, fabric, edges. It runs on this Mac.
+
+• **Generate** runs the model over the whole image at full resolution (about 3 minutes for 24 MP on an M1 Pro). It uses the current filter settings; generate again after large changes.
+• **Blend** sets how much of it is mixed in, instantly, in the preview and the render.
+• Only fine detail is taken from the model. Tone, colour and shape stay those of the classical result; the model may sharpen structure that is there but not draw new lines on smooth areas such as skin, and nothing is added in deep shadows or soft out-of-focus areas.
+• **The detail is generated, not measured.** It is plausible, not proof. Check faces and text at 100%.
+• Export (bottom of the panel) either bakes it in or writes it as a separate layer. Baked into a 16-bit TIFF it is blended into the image; baked into a DNG it becomes brightness per sensor pixel, so white balance and tone stay editable in your raw editor. The separate layer (<name>_ai_detail.tif) goes on top in Photoshop with blend mode Linear Light.
+
+The model is installed once with scripts/neural/convert_hypir.py (see the README).
+"""
+    static let rawData = """
+Denoises the RAW file's sensor data **before** it is turned into a colour image (demosaicing).
+
+Straight off the sensor, noise is fine-grained and random at every pixel, which makes it easiest to tell apart from detail. Colour reconstruction smears it into small clumps and "worms" that look like texture, so denoising afterwards has to choose between leaving them and blurring detail.
+
+• The noise profile comes from the sensor's own noise model, measured automatically from the image: there is nothing to build.
+• Tested on Canon M50 files with ISO 4000-level noise added to clean ISO 100 shots: 1.3–4.4 dB better luminance and 0.4–0.7 dB better colour than denoising the developed image.
+• Output can be a **DNG**: a RAW file with the denoised data that you edit like the original.
+
+Turn it off to develop first and denoise after (with profiles and presets, as for video).
+"""
+    static let temporal = """
+Compares each frame with its neighbours. Motion is tracked so that the same piece of the picture lines up from frame to frame. **Noise changes randomly between frames while real detail stays**, so averaging the aligned blocks removes noise without blurring. This is the strongest and most detail-preserving part of video noise reduction.
+
+• **Radius**: frames used on each side. More is cleaner and slower.
+• **Noise level**: how strongly it filters (100% = as profiled).
+• **Motion thresh.**: how different a block in a neighbour frame may be and still be used. Lower it if you see ghosting or smearing on fast motion.
+
+Photos: needs several images of a burst. A single photo has no neighbours, so it uses only the spatial filter.
+"""
+    static let spatial = """
+Works inside one frame. Each 8×8 block is grouped with similar blocks and transformed into frequencies, and **whatever matches the profiled noise is removed** while stronger structure is kept. It handles what the temporal filter cannot: moving areas, and single photos (where similar blocks are taken from elsewhere in the same image).
+
+• **Luma / Chroma level**: the noise level the filter assumes, relative to the profile. Raise it to remove more, lower it to keep more texture.
+• **Frequencies**: the same per band, from fine grain (High) to large blotches (Ultra Low). For example, lower High to keep a fine grain while still removing colour blotches.
+"""
+    static let amount = """
+Applied after filtering, so changes show instantly.
+
+• **Luminance / Chrominance**: how much of the removed noise is actually taken out. 100% removes all of it; 70% brings back 30% of the **fine** grain for a natural, film-like look, while the coarse blotches (mottle) and colour blotches come back far less (under 3%), so the result stays even. Colour (chroma) noise is usually best removed completely.
+• **Detail**: brings back fine texture the filter removed (hair, fabric, foliage, bark), but **only where the image has texture**. Some original grain returns with it; texture hides it, and flat areas such as skin, sky and walls stay clean. Nothing new is invented, so it can't create artifacts.
+• **Sharpen**: brings back crispness lost in denoising by boosting fine detail that is **clearly above the remaining noise**, so the noise itself is not sharpened back in. Edges are protected against halos. Start around 20–40% and check at 100% zoom.
+"""
 }
 
 struct SectionHeader: View {
@@ -80,6 +168,21 @@ struct ProfilePanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if let c = model.source?.capture { ClipInfoBox(info: c) }
+            if let still = model.source as? StillSource, still.isRAW {
+                RawDataBox(model: model, still: still)
+            }
+            if let still = model.source as? StillSource, still.rawData, let p = model.profile {
+                Divider()
+                ProfileSummary(profile: p)
+                Button { model.mode = .preview } label: { Label("Adjust & Preview", systemImage: "arrow.right.circle.fill") }
+                    .buttonStyle(.borderedProminent)
+            } else {
+                devicePanel
+            }
+        }
+    }
+
+    @ViewBuilder private var devicePanel: some View {
             SectionHeader(title: "Device Noise Profile")
             HStack {
                 Button { model.autoProfile() } label: { Label("Auto Profile", systemImage: "wand.and.stars") }
@@ -104,12 +207,10 @@ struct ProfilePanel: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
 
-            if let a = model.analysis, model.selection != nil {
+            if let a = model.analysis, model.selection != nil, !model.selectionDragging {
                 AnalysisBox(analysis: a)
             }
 
-            Divider()
-            PresetDrawer(model: model)
 
             if let p = model.profile {
                 Divider()
@@ -119,7 +220,32 @@ struct ProfilePanel: View {
             } else {
                 Text("profile not ready").font(.callout).foregroundStyle(.red)
             }
+    }
+}
+
+/// RAW files: denoise the sensor data before demosaicing (on by default), with an automatic noise profile.
+struct RawDataBox: View {
+    @Bindable var model: AppModel
+    let still: StillSource
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Toggle("Denoise RAW data (before demosaicing)", isOn: Binding(get: { model.rawDataMode }, set: { model.setRawDataMode($0) }))
+                    .toggleStyle(.switch).controlSize(.small).font(.callout.weight(.medium))
+                HelpButton(title: "RAW data denoising", text: HelpText.rawData)
+            }
+            if still.rawData, let t = still.cfa {
+                Label("Noise profile measured automatically from the sensor data. No profile to build.", systemImage: "checkmark.seal.fill")
+                    .font(.caption).foregroundStyle(.green).fixedSize(horizontal: false, vertical: true)
+                Text(String(format: "Sensor noise: %.2f%% of white in black, %.2f%% at mid grey", sqrt(t.noise.b) * 100, sqrt(t.noise.a * 0.18 + t.noise.b) * 100))
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if model.rawDataMode {
+                Text("This camera's RAW data can't be read directly (for example X-Trans or Foveon sensors), so the image is developed first and denoised after.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
         }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.05)))
     }
 }
 
@@ -271,31 +397,36 @@ struct FilterPanel: View {
                     .help("Step through frames with filtering (Space)")
             }
 
-            Divider()
-            PresetDrawer(model: model)
-
-            Divider()
-            HStack { SectionHeader(title: "Temporal filter"); Spacer(); Toggle("", isOn: $model.settings.temporalEnabled).toggleStyle(.switch).controlSize(.mini) }
-            Group {
-                HStack(spacing: 8) {
-                    Text("Radius").frame(width: 96, alignment: .leading)
-                    Picker("", selection: $model.settings.temporalRadius) {
-                        ForEach(1...5, id: \.self) { Text("\($0)").tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                }
-                .font(.callout)
-                .help("Frames used on each side of the current frame. More frames = stronger denoising, slower.")
-                LabeledSlider(title: "Noise level", value: $model.settings.temporalStrength, range: 0.3...2.5,
-                              help: "Scales the profile noise level for the temporal components (100% = as profiled).")
-                LabeledSlider(title: "Motion thresh.", value: $model.settings.motionThreshold, range: 0.2...3,
-                              help: "How different a motion-compensated block in a neighbour frame may be and still be used. Lower = safer with fast motion, higher = stronger.")
+            if (model.source as? StillSource)?.rawData == true {
+                Divider()
+                Label("RAW data mode: profile from the sensor noise model", systemImage: "camera.aperture")
+                    .font(.caption).foregroundStyle(.secondary)
             }
-            .disabled(!model.settings.temporalEnabled)
 
+            // a single photo has no neighbouring frames: nothing to set (the spatial filter does the work)
+            if !(model.source?.isStill == true && (model.source?.frameCount ?? 0) < 2) {
+                Divider()
+                HStack { SectionHeader(title: model.source?.isStill == true ? "Burst filter (temporal)" : "Temporal filter"); HelpButton(title: "Temporal filter", text: HelpText.temporal); Spacer(); Toggle("", isOn: $model.settings.temporalEnabled).toggleStyle(.switch).controlSize(.mini) }
+                Group {
+                    HStack(spacing: 8) {
+                        Text("Radius").frame(width: 96, alignment: .leading)
+                        Picker("", selection: $model.settings.temporalRadius) {
+                            ForEach(1...5, id: \.self) { Text("\($0)").tag($0) }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                    }
+                    .font(.callout)
+                    .help("Frames used on each side of the current frame. More frames = stronger denoising, slower.")
+                    LabeledSlider(title: "Noise level", value: $model.settings.temporalStrength, range: 0.3...2.5,
+                                  help: "Scales the profile noise level for the temporal components (100% = as profiled).")
+                    LabeledSlider(title: "Motion thresh.", value: $model.settings.motionThreshold, range: 0.2...3,
+                                  help: "How different a motion-compensated block in a neighbour frame may be and still be used. Lower = safer with fast motion, higher = stronger.")
+                }
+                .disabled(!model.settings.temporalEnabled)
+            }
             Divider()
-            HStack { SectionHeader(title: "Spatial filter"); Spacer(); Toggle("", isOn: $model.settings.spatialEnabled).toggleStyle(.switch).controlSize(.mini) }
+            HStack { SectionHeader(title: "Spatial filter"); HelpButton(title: "Spatial filter", text: HelpText.spatial); Spacer(); Toggle("", isOn: $model.settings.spatialEnabled).toggleStyle(.switch).controlSize(.mini) }
             Group {
                 LabeledSlider(title: "Luma level", value: Binding(get: { model.settings.lumaLevels[0] }, set: { v in
                     let d = v / max(model.settings.lumaLevels[0], 0.01)
@@ -323,12 +454,19 @@ struct FilterPanel: View {
             .disabled(!model.settings.spatialEnabled)
 
             Divider()
-            SectionHeader(title: "Noise reduction amount")
+            HStack { SectionHeader(title: "Noise reduction amount"); HelpButton(title: "Noise reduction amount", text: HelpText.amount) }
             LabeledSlider(title: "Luminance", value: $model.settings.lumaAmount, range: 0...1,
                           help: "Lower values keep some of the original grain for a natural look.")
             LabeledSlider(title: "Chrominance", value: $model.settings.chromaAmount, range: 0...1)
+            LabeledSlider(title: "Detail", value: $model.settings.detail, range: 0...1,
+                          help: "Brings back fine texture (hair, fabric, foliage) that the filter removed, only where the image has texture. Flat areas stay clean.")
             LabeledSlider(title: "Sharpen", value: $model.settings.sharpen, range: 0...1,
                           help: "Sharpens details that are above the noise level (does not amplify noise).")
+
+            if model.source?.isStill == true {
+                Divider()
+                NeuralPanel(model: model)
+            }
 
             Divider()
             SectionHeader(title: "General")
@@ -340,27 +478,147 @@ struct FilterPanel: View {
                 .labelsHidden()
             }
             .font(.callout)
-            HStack(spacing: 8) {
-                Text("Output").frame(width: 96, alignment: .leading)
-                Picker("", selection: $model.exportCodec) {
-                    ForEach(OutputCodec.allCases, id: \.self) { Text($0.title).tag($0) }
-                }
-                .labelsHidden()
-            }
-            .font(.callout)
-            Toggle(isOn: $model.exportDither) {
-                Text("Dither 10-bit output")
-            }
-            .toggleStyle(.checkbox).font(.callout)
-            .help("Adds a tiny triangular dither (±1 code) before rounding to 10 bit. Prevents banding in smooth gradients after heavy grading; adds no visible noise. Export only.")
-            if let src = model.source {
-                Text(model.exportCodec.sizeNote(for: src)).font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
             Button("Reset to defaults") { model.settings = FilterSettings() }
                 .font(.callout)
             Text("Drag the blue rectangle to choose the preview area. ← → step frames, F toggles the filter, Space plays. Scroll wheel or pinch zooms at the cursor (+ / − / 0 keys too); middle-drag, ⌥-drag or two-finger scroll pans; double-click fits.")
                 .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+// MARK: - Export
+
+struct ExportPanel: View {
+    @Bindable var model: AppModel
+    @State private var showInfo = false
+    var body: some View {
+        let still = model.source as? StillSource
+        let aiReady = still != nil && model.neuralEnabled && !model.neuralReady.isEmpty
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                SectionHeader(title: "Export")
+                Spacer()
+                Button { showInfo.toggle() } label: { Image(systemName: "info.circle") }
+                    .buttonStyle(.borderless)
+                    .popover(isPresented: $showInfo, arrowEdge: .leading) {
+                        Text(info(still)).font(.callout).padding(12).frame(width: 300).fixedSize(horizontal: false, vertical: true)
+                    }
+            }
+            if let still, still.rawData {
+                row("Format") {
+                    Picker("", selection: $model.stillFormat) {
+                        ForEach(StillExporter.Format.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }.labelsHidden()
+                }
+            } else if let still {
+                row("Format") { Text("16-bit TIFF").foregroundStyle(.secondary) }
+                Text(still.isRAW
+                     ? "DNG output needs RAW data mode: turn on \"Denoise RAW data\" under Prepare Noise."
+                     : "DNG output is for RAW files only.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else {
+                row("Format") {
+                    Picker("", selection: $model.exportCodec) {
+                        ForEach(OutputCodec.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }.labelsHidden()
+                }
+                Toggle(isOn: $model.exportDither) { Text("Dither 10-bit output") }
+                    .toggleStyle(.checkbox).font(.callout)
+                    .help("Adds a tiny triangular dither (±1 code) before rounding to 10 bit. Prevents banding in smooth gradients after heavy grading; adds no visible noise.")
+            }
+            if aiReady {
+                row("AI detail") {
+                    Picker("", selection: $model.neuralSeparate) {
+                        Text("Baked in").tag(false)
+                        Text("Separate layer").tag(true)
+                    }.labelsHidden()
+                }
+                if model.neuralSeparate {
+                    row("Layer space") {
+                        Picker("", selection: $model.layerSpace) {
+                            ForEach(StillExporter.LayerSpace.allCases, id: \.self) { Text($0.title).tag($0) }
+                        }.labelsHidden()
+                    }
+                    .help("The colour space of the Photoshop document you put the layer in. Otherwise Photoshop converts the layer and its grey midpoint moves, which shifts the brightness.")
+                }
+                Text(model.neuralSeparate
+                     ? "Image without AI, plus <name>_ai_detail.tif at 100 % (Blend is not applied): in Photoshop put it on top with blend mode Linear Light; opacity 100 % = Blend 1.0, mask as you like. Choose the document's colour space above (Same as image: ProPhoto, as the TIFF)."
+                     : (still?.rawData == true && model.stillFormat == .dng
+                        ? "Baked into the sensor data; white balance and tone stay editable."
+                        : "Blended into the image."))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Button { model.exportPanel() } label: {
+                Label(model.hasCustomRange ? "Export Range…" : "Export…", systemImage: "square.and.arrow.up").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(model.profile == nil || model.exporting)
+            .help(model.profile == nil ? "Build or load a noise profile first" : "Denoise and save")
+        }
+    }
+
+    private func row<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
+        HStack(spacing: 8) {
+            Text(title).frame(width: 72, alignment: .leading)
+            content()
+        }
+        .font(.callout)
+    }
+
+    private func info(_ still: StillSource?) -> String {
+        guard let still else { return (model.source as? VideoSource).map { model.exportCodec.sizeNote(for: $0) } ?? "A new movie file." }
+        if still.rawData && model.stillFormat == .dng {
+            return "A RAW file with the denoised sensor data, for Lightroom, Camera Raw, Capture One or Photos. Edit it like the original. Luminance amount is applied; Detail and Sharpen are not (use your editor's), and colour, white balance and exposure are left to the editor."
+        }
+        if still.rawData { return "Developed like the preview: ProPhoto RGB, 16 bit per channel, with the original EXIF." }
+        return still.isRAW
+            ? "ProPhoto RGB, 16 bit per channel, with the original EXIF (camera, lens, ISO). The RAW is developed with its own noise reduction and sharpening off; white balance and exposure as shot."
+            : "16 bit per channel in the image's own colour space, with the original EXIF."
+    }
+}
+
+// MARK: - Neural Detail
+
+struct NeuralPanel: View {
+    @Bindable var model: AppModel
+    var body: some View {
+        let ready = model.neuralReady.contains(model.frameIndex)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                SectionHeader(title: "Neural Detail (AI)")
+                HelpButton(title: "Neural Detail", text: HelpText.neural)
+                Spacer()
+                if ready { Toggle("", isOn: $model.neuralEnabled).toggleStyle(.switch).controlSize(.mini).help("Blend the neural detail in") }
+            }
+            if !model.neuralInstalled {
+                Text("The model is not installed. Run scripts/neural/convert_hypir.py once (≈3.4 GB download, then about a minute); it installs into ~/Library/Application Support/Denoise/Models.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else if model.neuralBusy {
+                ProgressView(value: model.neuralProgress).controlSize(.small)
+                HStack {
+                    Text(model.neuralStatus).font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Cancel") { model.cancelNeural() }.controlSize(.small)
+                }
+            } else {
+                HStack {
+                    Button { model.generateNeural() } label: { Label(ready ? "Regenerate" : "Generate Neural Detail", systemImage: "sparkles") }
+                        .disabled(model.profile == nil)
+                        .help("Runs the AI model over the whole denoised image (a few minutes). Then blend it in with the slider.")
+                    if ready {
+                        Button("Discard") { model.discardNeural() }.controlSize(.small)
+                    }
+                }
+                if ready {
+                    LabeledSlider(title: "Blend", value: $model.neuralAmount, range: 0...1.5,
+                                  help: "How much of the neural detail is mixed into the denoised image.")
+                        .disabled(!model.neuralEnabled)
+                }
+                if !model.neuralStatus.isEmpty {
+                    Text(model.neuralStatus).font(.caption).foregroundStyle(.secondary)
+                }
+            }
         }
     }
 }
@@ -433,7 +691,9 @@ struct TimelineBar: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            if !model.thumbnails.isEmpty, let src = model.source {
+            // stills: no timeline for a single image; a burst keeps its strip to pick images, without in/out points
+            if !model.thumbnails.isEmpty, let src = model.source, !(src.isStill && src.frameCount < 2) {
+                let still = src.isStill
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
                         HStack(spacing: 1) {
@@ -448,7 +708,7 @@ struct TimelineBar: View {
                         let r = model.exportRange ?? 0...(src.frameCount - 1)
                         let x0 = CGFloat(r.lowerBound) / span * W
                         let x1 = CGFloat(r.upperBound) / span * W
-                        let custom = model.hasCustomRange
+                        let custom = model.hasCustomRange && !still
                         if custom {
                             // dim what is outside the export range
                             Rectangle().fill(Color.black.opacity(0.6)).frame(width: max(0, x0), height: 46)
@@ -469,19 +729,21 @@ struct TimelineBar: View {
                         }
                         let x = CGFloat(model.frameIndex) / span * W
                         Rectangle().fill(Color.accentColor).frame(width: 2, height: 46).offset(x: x - 1)
-                        // in / out handles
-                        RangeHandle(isIn: true, active: custom)
-                            .offset(x: x0)
-                            .highPriorityGesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("timeline"))
-                                .onChanged { g in model.dragIn(to: frameAt(g.location.x)) }
-                                .onEnded { _ in model.scrubEnded() })
-                            .help("Drag to set the export start (I)")
-                        RangeHandle(isIn: false, active: custom)
-                            .offset(x: x1 - RangeHandle.width)
-                            .highPriorityGesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("timeline"))
-                                .onChanged { g in model.dragOut(to: frameAt(g.location.x)) }
-                                .onEnded { _ in model.scrubEnded() })
-                            .help("Drag to set the export end (O)")
+                        if !still {
+                            // in / out handles
+                            RangeHandle(isIn: true, active: custom)
+                                .offset(x: x0)
+                                .highPriorityGesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("timeline"))
+                                    .onChanged { g in model.dragIn(to: frameAt(g.location.x)) }
+                                    .onEnded { _ in model.scrubEnded() })
+                                .help("Drag to set the export start (I)")
+                            RangeHandle(isIn: false, active: custom)
+                                .offset(x: x1 - RangeHandle.width)
+                                .highPriorityGesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("timeline"))
+                                    .onChanged { g in model.dragOut(to: frameAt(g.location.x)) }
+                                    .onEnded { _ in model.scrubEnded() })
+                                .help("Drag to set the export end (O)")
+                        }
                     }
                     .coordinateSpace(name: "timeline")
                     .contentShape(Rectangle())
@@ -493,11 +755,18 @@ struct TimelineBar: View {
                 .frame(height: 46)
             }
             HStack(spacing: 10) {
+                if let src = model.source, src.isStill {
+                    if src.frameCount > 1 {
+                        Button { model.step(-1) } label: { Image(systemName: "chevron.left") }.buttonStyle(.borderless).help("Previous image (←)")
+                        Button { model.step(1) } label: { Image(systemName: "chevron.right") }.buttonStyle(.borderless).help("Next image (→)")
+                        Text("image \(model.frameIndex + 1) of \(src.frameCount)").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                } else if let src = model.source {
                 Button { model.step(-1) } label: { Image(systemName: "backward.frame.fill") }.buttonStyle(.borderless)
                 Button { model.step(1) } label: { Image(systemName: "forward.frame.fill") }.buttonStyle(.borderless)
                 Text(model.timecode).font(.callout.monospacedDigit())
-                if let src = model.source {
-                    Text("frame \(model.frameIndex) / \(src.frameCount - 1)").font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                    Text("frame \(model.frameIndex) / \(src.frameCount - 1)")
+                        .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                     Divider().frame(height: 16)
                     Button { model.setIn() } label: { Label("In", systemImage: "arrow.right.to.line") }
                         .buttonStyle(.borderless).help("Set export start at the current frame (I)")

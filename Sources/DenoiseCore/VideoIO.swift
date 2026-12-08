@@ -91,7 +91,8 @@ public enum PixelConverter {
 }
 
 /// Information about and random access into a video file.
-public final class VideoSource: @unchecked Sendable {
+public final class VideoSource: MediaSource, @unchecked Sendable {
+    public let isStill = false
     public let url: URL
     public let asset: AVURLAsset
     public let track: AVAssetTrack
@@ -158,6 +159,19 @@ public final class VideoSource: @unchecked Sendable {
     }
 
     public var duration: Double { Double(frameCount) / fps }
+
+    /// Colour space of the decoded RGB (Y'CbCr->RGB with the source matrix, still transfer-encoded),
+    /// so macOS displays HLG/PQ/BT.2020 footage correctly in the viewer. Viewer only.
+    public var displaySpace: CGColorSpace {
+        let tf = colorProperties[AVVideoTransferFunctionKey] as? String
+        let prim = colorProperties[AVVideoColorPrimariesKey] as? String
+        let name: CFString
+        if tf == AVVideoTransferFunction_ITU_R_2100_HLG { name = CGColorSpace.itur_2100_HLG }
+        else if tf == AVVideoTransferFunction_SMPTE_ST_2084_PQ { name = CGColorSpace.itur_2100_PQ }
+        else if prim == AVVideoColorPrimaries_ITU_R_2020 || (prim == nil && matrix == .bt2020) { name = CGColorSpace.itur_2020 }
+        else { name = CGColorSpace.itur_709 }
+        return CGColorSpace(name: name) ?? CGColorSpaceCreateDeviceRGB()
+    }
 
     public func time(ofFrame i: Int) -> CMTime {
         CMTimeAdd(startTime, CMTimeMultiply(frameDuration, multiplier: Int32(i)))
@@ -421,6 +435,10 @@ public final class VideoExporter: @unchecked Sendable {
         let start = Date()
         for t in range {
             if isCancelled { break }
+            // One pool per frame: this runs off the main thread, so autoreleased Metal command buffers,
+            // decoded sample buffers and output pixel buffers would otherwise pile up until the export ends
+            // (several GB on a long clip, until the machine swaps to a halt).
+            try autoreleasepool {
             let out = try proc.output(t)
             decoded = decoded.filter { $0.key >= t - 2 * r - 1 }
             guard let pool = adaptor.pixelBufferPool else { throw DenoiseError.video("No pixel buffer pool: \(writer.error?.localizedDescription ?? "")") }
@@ -442,6 +460,7 @@ public final class VideoExporter: @unchecked Sendable {
             }
             let done = t - range.lowerBound + 1
             progress(Progress(frame: done, total: range.count, fps: Double(done) / max(0.001, Date().timeIntervalSince(start))))
+            }
         }
         reader.cancelReading()
         vin.markAsFinished()

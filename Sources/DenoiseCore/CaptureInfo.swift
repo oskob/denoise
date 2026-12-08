@@ -31,6 +31,8 @@ public struct CaptureInfo: Codable, Equatable, Sendable {
     /// In-camera noise reduction setting (Panasonic: -5...+5, 0 = standard).
     public var inCameraNR: Int?
     public var recorded: Date?
+    /// True for still images (RAW/TIFF/JPEG...). Still and video noise never match each other.
+    public var isStill: Bool?
 
     public init() {}
 
@@ -82,7 +84,7 @@ public struct CaptureInfo: Codable, Equatable, Sendable {
     /// How well a profile captured with `self` fits a clip with `other`. Camera, ISO, gamma and
     /// resolution decide the noise; nil means it does not fit (different camera or missing camera).
     public func matchScore(_ other: CaptureInfo) -> Int? {
-        guard let a = camera, let b = other.camera, a == b else { return nil }
+        guard let a = camera, let b = other.camera, a == b, (isStill ?? false) == (other.isStill ?? false) else { return nil }
         var s = 1
         if let x = iso, let y = other.iso { if x == y { s += 4 } else { return nil } }
         if let x = gamma, let y = other.gamma { if x == y { s += 2 } else { return nil } }

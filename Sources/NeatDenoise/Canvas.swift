@@ -5,7 +5,7 @@ import SwiftUI
 /// Image viewer with zoom/pan and an editable rectangle overlay.
 /// Coordinates of rectangles are in image pixels.
 final class CanvasView: NSView {
-    enum RectStyle { case profileGood, profileWarn, profileBad, preview, none }
+    enum RectStyle { case profileGood, profileWarn, profileBad, profileDrawing, preview, none }
 
     var image: CGImage? { didSet { if oldValue?.width != image?.width || oldValue?.height != image?.height { fitIfNeeded() }; needsDisplay = true } }
     var overlayImage: CGImage? { didSet { needsDisplay = true } }
@@ -36,6 +36,8 @@ final class CanvasView: NSView {
     private var drag: Drag = .none
 
     override var isFlipped: Bool { true }
+    // Since the macOS 14 SDK views no longer clip their drawing by default: keep the zoomed image inside the canvas.
+    override var clipsToBounds: Bool { get { true } set {} }
     override var acceptsFirstResponder: Bool { true }
 
     private func fitIfNeeded() { zoom = nil; if let i = image { center = CGPoint(x: i.width / 2, y: i.height / 2) } }
@@ -81,7 +83,7 @@ final class CanvasView: NSView {
         NSColor(white: 0.16, alpha: 1).setFill()
         bounds.fill()
         guard let ctx = NSGraphicsContext.current?.cgContext, let img = image else {
-            let s = "Open a video (⌘O) or drop a file here" as NSString
+            let s = "Open a video or photos, RAW included (⌘O), or drop files here" as NSString
             let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 15, weight: .medium), .foregroundColor: NSColor(white: 0.6, alpha: 1)]
             let sz = s.size(withAttributes: attrs)
             s.draw(at: CGPoint(x: bounds.midX - sz.width / 2, y: bounds.midY - sz.height / 2), withAttributes: attrs)
@@ -104,6 +106,7 @@ final class CanvasView: NSView {
         case .profileGood: color = NSColor(calibratedRed: 0.1, green: 0.85, blue: 0.1, alpha: 1); lineW = 4
         case .profileWarn: color = NSColor(calibratedRed: 0.95, green: 0.78, blue: 0.1, alpha: 1); lineW = 4
         case .profileBad: color = NSColor(calibratedRed: 0.95, green: 0.2, blue: 0.15, alpha: 1); lineW = 4
+        case .profileDrawing: color = NSColor(white: 0.92, alpha: 1); lineW = 2      // being dragged: not judged yet
         case .preview: color = NSColor(calibratedRed: 0.25, green: 0.45, blue: 1.0, alpha: 1); lineW = 1.5
         case .none: return
         }
@@ -316,7 +319,7 @@ final class CanvasView: NSView {
     }
 
     // MARK: drag & drop of files
-    var onDropFile: ((URL) -> Void)?
+    var onDropFile: (([URL]) -> Void)?
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         registerForDraggedTypes([.fileURL])
@@ -325,8 +328,8 @@ final class CanvasView: NSView {
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { .copy }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        guard let url = (sender.draggingPasteboard.readObjects(forClasses: [NSURL.self]) as? [URL])?.first else { return false }
-        onDropFile?(url)
+        guard let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self]) as? [URL], !urls.isEmpty else { return false }
+        onDropFile?(urls)
         return true
     }
 }
@@ -344,7 +347,7 @@ struct CanvasRepresentable: NSViewRepresentable {
         let m = model
         v.image = m.frameImage
         v.viewGain = CGFloat(pow(2, m.viewBrightness))
-        v.onDropFile = { url in m.open(url: url) }
+        v.onDropFile = { urls in m.open(urls: urls) }
         v.onKey = { key in m.handleKey(key) }
         v.onZoomChange = { z in DispatchQueue.main.async { m.zoomFactor = z } }
         switch m.mode {
@@ -354,7 +357,11 @@ struct CanvasRepresentable: NSViewRepresentable {
             v.onRectChange = { r, final in m.selectionChanged(r, final: final) }
             v.cornerLabel = nil
             v.busy = false
-            if m.analysisPending && m.selection != nil && m.analysis == nil {
+            if m.selectionDragging {
+                v.topLabel = nil                    // nothing until the rectangle is released
+                v.bottomLines = []
+                v.style = .profileDrawing
+            } else if m.analysisPending && m.selection != nil && m.analysis == nil {
                 v.topLabel = "Analyzing…"
                 v.bottomLines = []
                 v.style = .profileWarn

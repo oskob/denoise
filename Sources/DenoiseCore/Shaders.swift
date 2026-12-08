@@ -251,27 +251,95 @@ kernel void blend(device const float* a [[buffer(0)]], device const float* b [[b
     if (i < n) out[i] = a[i] + t * (b[i] - a[i]);
 }
 
-// Unsharp mask restricted to detail above the noise floor:
-// out = x + amount * soft(x - blur(x)), soft() suppresses small (noise level) detail.
-struct SharpParams { int w, h; float amount, thresh; };
-kernel void sharpen(device const float* src [[buffer(0)]], device float* dst [[buffer(1)]],
-                    constant SharpParams& p [[buffer(2)]], uint2 g [[thread_position_in_grid]])
+// Grain retention ("amount" below 100 %): puts back part of the removed noise r = N - F, split at ~1 px
+// (5-tap binomial, sigma 1): the fine part with weight `fine`, the coarse part (blotches) with `coarse`,
+// which is much smaller. Fine grain reads as natural; coarse residual noise reads as mottle.
+struct GrainParams { int w, h; float fine, coarse; };
+kernel void grain_mix(device const float* N [[buffer(0)]], device const float* F [[buffer(1)]],
+                      device float* out [[buffer(2)]], constant GrainParams& p [[buffer(3)]],
+                      uint2 g [[thread_position_in_grid]])
 {
     if (int(g.x) >= p.w || int(g.y) >= p.h) return;
     const float k[5] = {0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f};
-    float b = 0.0f;
+    float c = 0.0f;
     for (int j = 0; j < 5; j++) {
         int y = clamp(int(g.y) + j - 2, 0, p.h - 1);
         for (int i = 0; i < 5; i++) {
             int x = clamp(int(g.x) + i - 2, 0, p.w - 1);
-            b += k[i] * k[j] * src[y * p.w + x];
+            int q = y * p.w + x;
+            c += k[i] * k[j] * (N[q] - F[q]);
+        }
+    }
+    int o = g.y * p.w + g.x;
+    float r = N[o] - F[o];
+    out[o] = F[o] + p.fine * (r - c) + p.coarse * c;
+}
+
+// Noise-aware unsharp mask (luma):
+//   d = x - gauss(x)                      fine detail (Gaussian, sigma ~1 px)
+//   t = thresh * sqrt(gain(L))            residual-noise level at this brightness
+//   y = x + amount * d * d^2/(d^2 + t^2)  detail well above t is boosted fully, noise-level detail barely
+// then clamped to the 3x3 neighbourhood range plus a small margin, so edges do not get halos.
+struct SharpParams { int w, h; float amount, thresh; };
+inline float lut_gain_s(device const float* lut, float L) {
+    float x = clamp(L, 0.0f, 1.0f) * 63.0f;
+    int i = min(int(x), 62);
+    return mix(lut[i], lut[i + 1], x - float(i));
+}
+kernel void sharpen(device const float* src [[buffer(0)]], device float* dst [[buffer(1)]],
+                    constant SharpParams& p [[buffer(2)]], device const float* gainLut [[buffer(3)]],
+                    uint2 g [[thread_position_in_grid]])
+{
+    if (int(g.x) >= p.w || int(g.y) >= p.h) return;
+    const float k[5] = {0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f};
+    float b = 0.0f;
+    float mn = INFINITY, mx = -INFINITY;
+    for (int j = 0; j < 5; j++) {
+        int y = clamp(int(g.y) + j - 2, 0, p.h - 1);
+        for (int i = 0; i < 5; i++) {
+            int x = clamp(int(g.x) + i - 2, 0, p.w - 1);
+            float v = src[y * p.w + x];
+            b += k[i] * k[j] * v;
+            mn = min(mn, v); mx = max(mx, v);
         }
     }
     float x = src[g.y * p.w + g.x];
     float d = x - b;
-    float a = abs(d);
-    float s = a / (a + p.thresh + 1e-8f);
-    dst[g.y * p.w + g.x] = x + p.amount * d * s * s;
+    float t = p.thresh * sqrt(max(lut_gain_s(gainLut, x), 1e-6f));
+    float s = d * d / (d * d + t * t + 1e-12f);
+    float y = x + p.amount * d * s;
+    float margin = 0.1f * (mx - mn);
+    dst[g.y * p.w + g.x] = clamp(y, mn - margin, mx + margin);
+}
+
+// ---------------------------------------------------------------- detail recovery
+// Puts back what the filter removed (noisy - filtered), but only where the filtered image has texture:
+// high-pass energy well above the noise level there. In texture the returning grain is masked by the
+// detail and reads as crispness (hair, fabric, foliage); flat areas (skin, sky, walls) stay clean.
+// Nothing is synthesized, so it cannot create artifacts: at most original noise comes back in texture.
+
+struct DetailParams { int w, h; float amount, sigma2, lo, hi; };
+
+kernel void detail_recover(device const float* F [[buffer(0)]], device const float* N [[buffer(1)]],
+                           device const float* gainLut [[buffer(2)]], device float* out [[buffer(3)]],
+                           constant DetailParams& p [[buffer(4)]], uint2 g [[thread_position_in_grid]])
+{
+    if (int(g.x) >= p.w || int(g.y) >= p.h) return;
+    uint idx = g.y * p.w + g.x;
+    float x = F[idx];
+    float s2 = p.sigma2 * lut_gain_s(gainLut, x);
+    float T = 0.0f;
+    for (int j = -2; j <= 2; j++) {
+        for (int i = -2; i <= 2; i++) {
+            int xx = clamp(int(g.x) + i, 1, p.w - 2), yy = clamp(int(g.y) + j, 1, p.h - 2);
+            float c = F[yy * p.w + xx];
+            float b = (F[(yy - 1) * p.w + xx] + F[(yy + 1) * p.w + xx] + F[yy * p.w + xx - 1] + F[yy * p.w + xx + 1]) * 0.25f;
+            T += (c - b) * (c - b);
+        }
+    }
+    T /= 25.0f;
+    float m = smoothstep(p.lo, p.hi, T / max(s2, 1e-12f));
+    out[idx] = x + p.amount * m * (N[idx] - x);
 }
 
 // ---------------------------------------------------------------- motion estimation
@@ -537,6 +605,93 @@ kernel void match_patches(device const float* frames [[buffer(0)]],
     }
 }
 
+// ---------------------------------------------------------------- non-local (same-frame) block matching
+//
+// BM3D-style grouping inside the reference frame: for every reference patch, the K most similar 8x8
+// patches within +-R (excluding the patch itself), ordered by distance. Pass 1 compares the noisy
+// patches, pass 2 the pilot. Results are integer luma offsets, REJECT-terminated.
+
+struct SpatialMatchParams {
+    int w, h, step, gw, gh, center, planeSize, R, K, usePilot, minDist, cstride;
+    float thrMul, thrAbs, psdMean, pilotNoise, relTol;
+};
+
+#define MAXC 1089   // (2*16+1)^2 candidates
+
+kernel void match_spatial(device const float* frames [[buffer(0)]],
+                          device const float* pilot [[buffer(1)]],
+                          device const float* gainLut [[buffer(2)]],
+                          device int2* out [[buffer(3)]],
+                          constant SpatialMatchParams& p [[buffer(4)]],
+                          uint2 tid [[thread_position_in_threadgroup]],
+                          uint2 tg [[threadgroup_position_in_grid]],
+                          uint sg [[simdgroup_index_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float scratch[2];
+    threadgroup float refp[64];
+    threadgroup float dist[MAXC];
+    threadgroup float minV[2];
+    threadgroup int minI[2];
+
+    int gx = int(tg.x), gy = int(tg.y);
+    if (gx >= p.gw || gy >= p.gh) return;
+    int px = min(gx * p.step, p.w - 8);
+    int py = min(gy * p.step, p.h - 8);
+    int tx = int(tid.x), ty = int(tid.y);
+    int lid = ty * 8 + tx;
+    device const float* src = (p.usePilot ? pilot : frames) + p.center * p.planeSize;
+    float r = src[(py + ty) * p.w + px + tx];
+    refp[lid] = r;
+    float L = tg_sum(frames[p.center * p.planeSize + (py + ty) * p.w + px + tx], scratch, sg, lane) / 64.0f;
+    float sigma2 = p.psdMean * lut_gain(gainLut, L);
+    float rmean = tg_sum(r, scratch, sg, lane) / 64.0f;
+    float rvar = tg_sum((r - rmean) * (r - rmean), scratch, sg, lane) / 64.0f;
+    float sigVar = max(0.0f, rvar - sigma2 * (p.usePilot ? p.pilotNoise : 1.0f));
+    float thr = p.thrMul * sigma2 + p.thrAbs + p.relTol * sigVar;
+
+    int cs = max(1, p.cstride);
+    int side = 2 * (p.R / cs) + 1, nC = side * side;
+    int x0 = px - (p.R / cs) * cs, y0 = py - (p.R / cs) * cs;
+    for (int c = lid; c < nC; c += 64) {
+        int qx = x0 + (c % side) * cs, qy = y0 + (c / side) * cs;
+        float d = INFINITY;
+        if (qx >= 0 && qy >= 0 && qx <= p.w - 8 && qy <= p.h - 8 && max(abs(qx - px), abs(qy - py)) >= p.minDist) {
+            d = 0.0f;
+            device const float* q = src + qy * p.w + qx;
+            for (int yy = 0; yy < 8; yy++)
+                for (int xx = 0; xx < 8; xx++) { float e = refp[yy * 8 + xx] - q[yy * p.w + xx]; d += e * e; }
+            d /= 64.0f;
+            if (d >= thr) d = INFINITY;
+        }
+        dist[c] = d;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int base = (gy * p.gw + gx) * p.K;
+    for (int j = 0; j < p.K; j++) {
+        // parallel arg-min
+        float bv = INFINITY; int bi = -1;
+        for (int c = lid; c < nC; c += 64) { float v = dist[c]; if (v < bv) { bv = v; bi = c; } }
+        float m = simd_min(bv);
+        int mi = simd_min(bv == m && bi >= 0 ? bi : 0x7fffffff);
+        if (lane == 0) { minV[sg] = m; minI[sg] = mi; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float best = min(minV[0], minV[1]);
+        int besti = minV[0] <= minV[1] ? minI[0] : minI[1];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!isfinite(best) || besti == 0x7fffffff) {
+            if (lid == 0) for (int k = j; k < p.K; k++) out[base + k] = int2(REJECT, REJECT);
+            return;
+        }
+        if (lid == 0) {
+            out[base + j] = int2(x0 + (besti % side) * cs - px, y0 + (besti / side) * cs - py);
+            dist[besti] = INFINITY;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 // ---------------------------------------------------------------- 3D transform filter
 
 struct FilterParams {
@@ -546,6 +701,8 @@ struct FilterParams {
     int csx, csy, isChroma, refineR;
     float lambdaHard, spatialMult, temporalMult;
     int lumaW, lumaH;              // guide (luma) plane dims
+    int nSpatial;                  // same-frame similar patches per luma match-grid cell (0 = none)
+    int nAggregate;                // how many of them are written back (besides the reference)
 };
 
 kernel void filter3d(device const float* frames [[buffer(0)]],
@@ -560,6 +717,7 @@ kernel void filter3d(device const float* frames [[buffer(0)]],
                      device atomic_float* acc [[buffer(9)]],
                      device atomic_float* wacc [[buffer(10)]],
                      constant FilterParams& p [[buffer(11)]],
+                     device const int2* smatches [[buffer(12)]],
                      uint2 tid [[thread_position_in_threadgroup]],
                      uint2 tg [[threadgroup_position_in_grid]],
                      uint sg [[simdgroup_index_in_threadgroup]],
@@ -570,7 +728,7 @@ kernel void filter3d(device const float* frames [[buffer(0)]],
     threadgroup float scratch[2];
     threadgroup float2 qpos[MAXF];
     threadgroup int fidx[MAXF];
-    threadgroup int shared_n, shared_ci;
+    threadgroup int shared_n, shared_ci, shared_nt;
 
     int gx = int(tg.x), gy = int(tg.y);
     if (gx >= p.gw || gy >= p.gh) return;
@@ -581,16 +739,17 @@ kernel void filter3d(device const float* frames [[buffer(0)]],
     bool pass2 = p.pass == 2;
 
     // ---- group formation from the luma matches
-    int mi;
+    int mi, cell;
     if (p.isChroma) {
         int lx = px * p.csx + 4 * p.csx - 4;
         int ly = py * p.csy + 4 * p.csy - 4;
         int mgx = clamp(int(round(float(lx) / float(p.mstep))), 0, p.mgw - 1);
         int mgy = clamp(int(round(float(ly) / float(p.mstep))), 0, p.mgh - 1);
-        mi = (mgy * p.mgw + mgx) * p.nFrames;
+        cell = mgy * p.mgw + mgx;
     } else {
-        mi = (gy * p.gw + gx) * p.nFrames;
+        cell = gy * p.gw + gx;
     }
+    mi = cell * p.nFrames;
     if (k == 0) {
         int n = 0, ci = 0;
         for (int f = 0; f < p.nFrames; f++) {
@@ -603,16 +762,26 @@ kernel void filter3d(device const float* frames [[buffer(0)]],
             fidx[n] = f;
             n++;
         }
-        shared_n = n; shared_ci = ci;
+        int nt = n;
+        // same-frame similar patches (non-local grouping); offsets are integer luma pixels
+        for (int j = 0; j < p.nSpatial && n < MAXF; j++) {
+            int2 di = smatches[cell * p.nSpatial + j];
+            if (di.x == REJECT) break;
+            float2 d = float2(di) / float2(p.csx, p.csy);
+            qpos[n] = float2(clamp(float(px) + d.x, 0.0f, float(p.w - 8)), clamp(float(py) + d.y, 0.0f, float(p.h - 8)));
+            fidx[n] = p.center;
+            n++;
+        }
+        shared_n = n; shared_ci = ci; shared_nt = nt;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    int n = shared_n, ci = shared_ci;
+    int n = shared_n, ci = shared_ci, nt = shared_nt;
 
     device const float* msrc = pass2 ? pilot : frames;
     // ---- chroma: small refinement of the (subsampled) luma motion on its own data
     if (p.isChroma && p.refineR > 0) {
         float r = msrc[p.center * p.planeSize + (py + ty) * p.w + px + tx];
-        for (int j = 0; j < n; j++) {
+        for (int j = 0; j < nt; j++) {
             if (j == ci) continue;
             float2 q0 = qpos[j];
             device const float* fr = msrc + fidx[j] * p.planeSize;
@@ -721,30 +890,36 @@ kernel void filter3d(device const float* frames [[buffer(0)]],
         }
     }
 
-    // ---- inverse temporal transform: only the reference frame slice is needed
-    float o = 0.0f;
-    for (int m = 0; m < n; m++) o += tdct[toff + m * n + ci] * c[m];
     float wtot = tg_sum(wsum, scratch, sg, lane);
     float weight = 1.0f / max(wtot, 1e-10f);
-
-    // ---- inverse 2D DCT of the reference slice (blk/pil are free again: tg_sum above synchronised)
-    // remove the mean again before the inverse 2D DCT (IDCT of DC 8*mb is exactly the constant mb)
-    pil[k] = ft(k == 0 ? o - 8.0f * mb : o);   // coefficient (v=ty,u=tx)
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    {   // rows: out row-space over v: R[v][x] = sum_u C[u][x] * c[v][u]
-        ft s = 0;
-        for (int u = 0; u < 8; u++) s += ft(dct[u * 8 + tx]) * pil[ty * 8 + u];
-        blk[k] = s;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    ft vs = 0;
-    for (int v = 0; v < 8; v++) vs += ft(dct[v * 8 + ty]) * blk[v * 8 + tx];
-    float val = float(vs) + mb;
-
     float wk = window[k] * weight;
-    int oi = (py + ty) * p.w + px + tx;
-    atomic_fetch_add_explicit(&acc[oi], val * wk, memory_order_relaxed);
-    atomic_fetch_add_explicit(&wacc[oi], wk, memory_order_relaxed);
+
+    // ---- inverse transform and aggregation of every member that lies in the reference frame at an
+    // integer position: the reference patch and its same-frame similar patches (BM3D aggregation).
+    // Members from other frames only contribute through the transform.
+    for (int j = 0; j < n; j++) {
+        bool own = j == ci || (j >= nt && j < nt + p.nAggregate && fidx[j] == p.center);
+        float2 q = qpos[j];
+        if (!own || q.x != floor(q.x) || q.y != floor(q.y)) continue;   // uniform across the threadgroup
+        float o = 0.0f;
+        for (int m = 0; m < n; m++) o += tdct[toff + m * n + j] * c[m];
+        // remove the mean again before the inverse 2D DCT (IDCT of DC 8*mb is exactly the constant mb)
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        pil[k] = ft(k == 0 ? o - 8.0f * mb : o);   // coefficient (v=ty,u=tx)
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {   // rows: R[v][x] = sum_u C[u][x] * c[v][u]
+            ft s = 0;
+            for (int u = 0; u < 8; u++) s += ft(dct[u * 8 + tx]) * pil[ty * 8 + u];
+            blk[k] = s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        ft vs = 0;
+        for (int v = 0; v < 8; v++) vs += ft(dct[v * 8 + ty]) * blk[v * 8 + tx];
+        float val = float(vs) + mb;
+        int oi = (int(q.y) + ty) * p.w + int(q.x) + tx;
+        atomic_fetch_add_explicit(&acc[oi], val * wk, memory_order_relaxed);
+        atomic_fetch_add_explicit(&wacc[oi], wk, memory_order_relaxed);
+    }
 }
 
 kernel void normalize_acc(device const float* acc [[buffer(0)]], device const float* wacc [[buffer(1)]],

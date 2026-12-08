@@ -105,7 +105,7 @@ final class PresetStore {
         guard let c, let cam = c.camera, c.iso != nil else { return [] }
         let same = presets.filter { p in
             guard let pc = p.capture, p.profile.estimatedFrom == nil, pc.iso != nil, pc.camera == cam else { return false }
-            return pc.gamma == c.gamma
+            return pc.gamma == c.gamma && (pc.isStill ?? false) == (c.isStill ?? false)
         }
         let sameRes = same.filter { $0.capture?.width == c.width && $0.capture?.height == c.height }
         return Set(sameRes.compactMap { $0.capture?.iso }).count >= 2 ? sameRes : same

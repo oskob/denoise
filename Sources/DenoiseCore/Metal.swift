@@ -33,7 +33,7 @@ public final class GPU: @unchecked Sendable {
     public let dctBuffer: MTLBuffer
     /// Kaiser window (beta = 2) for aggregation.
     public let windowBuffer: MTLBuffer
-    /// Orthonormal temporal DCT matrices for n = 1...11, packed.
+    /// Orthonormal group (temporal / non-local) DCT matrices for n = 1...16, packed.
     public let tdctBuffer: MTLBuffer
 
     init() throws {
@@ -47,7 +47,7 @@ public final class GPU: @unchecked Sendable {
             throw DenoiseError.shader("\(error)")
         }
         for name in ["unpack16", "unpack8", "pack16", "to_bgra8", "crop", "down2", "up2add", "sub", "blend", "blur121",
-                     "sharpen", "me_search", "match_patches", "filter3d", "normalize_acc"] {
+                     "sharpen", "me_search", "match_patches", "filter3d", "normalize_acc", "match_spatial", "detail_recover", "grain_mix"] {
             guard let f = lib.makeFunction(name: name) else { throw DenoiseError.shader("missing \(name)") }
             pipelines[name] = try dev.makeComputePipelineState(function: f)
         }
@@ -55,7 +55,7 @@ public final class GPU: @unchecked Sendable {
         dctBuffer = dev.makeBuffer(bytes: dct, length: 64 * 4, options: .storageModeShared)!
         windowBuffer = dev.makeBuffer(bytes: DCT8.kaiserWindow(beta: 2.0), length: 64 * 4, options: .storageModeShared)!
         var t: [Float] = []
-        for n in 1...11 {
+        for n in 1...16 {
             for m in 0..<n {
                 for j in 0..<n {
                     let s = m == 0 ? sqrt(1.0 / Double(n)) : sqrt(2.0 / Double(n))
@@ -74,7 +74,7 @@ public final class GPU: @unchecked Sendable {
     public var useHalf = ProcessInfo.processInfo.environment["DN_HALF"] != nil
 
     func patchPipeline(_ name: String, maxFrames: Int) -> MTLComputePipelineState {
-        let n = [3, 5, 7, 9, 11].first { $0 >= maxFrames } ?? 11
+        let n = [3, 5, 7, 9, 11, 16].first { $0 >= maxFrames } ?? 16
         let h = useHalf ? "h" : ""
         let key = "\(name)#\(n)\(h)"
         variantLock.lock(); defer { variantLock.unlock() }
