@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
+# Licence: this script is derived from HYPIR's inference code (HYPIR/enhancer/sd2.py and configs/sd2_gradio.yaml in
+# https://github.com/XPixelGroup/HYPIR: the LoRA setup, timestep and one-step sampling follow it). It is therefore
+# NOT covered by Denoise's own licence (The Unlicense) but by the HYPIR Software License Agreement
+# (scripts/neural/licenses/LICENSE-HYPIR.txt): non-commercial use only; commercial use needs SupPixel's permission.
 """Builds the Core ML model behind Denoise's "Neural Detail" mode (stills).
 
-HYPIR-SD2 (XPixelGroup, Apache-2.0: https://github.com/XPixelGroup/HYPIR) is a one-step diffusion restorer:
+HYPIR-SD2 (XPixelGroup / SupPixel, https://github.com/XPixelGroup/HYPIR; non-commercial use only, weights not to be
+redistributed: see scripts/neural/licenses/LICENSE-HYPIR.txt) is a one-step diffusion restorer:
 Stable Diffusion 2.1 base with a LoRA, run once at a fixed timestep. This script
 
   1. loads SD 2.1 base and the HYPIR LoRA and merges the LoRA into the UNet weights,
@@ -12,9 +17,11 @@ Stable Diffusion 2.1 base with a LoRA, run once at a fixed timestep. This script
 
 The app tiles full images through this model and keeps only the fine detail it adds (see Neural.swift).
 
-Setup (once: ~3.4 GB download, then about a minute to convert on an M1 Pro):
+The app runs this itself (Neural Detail -> Set Up AI Model... -> Download & Build), in a private Python environment
+it sets up with uv, and deletes everything but the compiled model afterwards. To run it by hand instead
+(once: ~3.6 GB of weights, then about a minute to convert on an M1 Pro):
     uv venv --python 3.12 .venv-neural
-    uv pip install --python .venv-neural/bin/python torch diffusers transformers peft accelerate coremltools huggingface_hub safetensors
+    uv pip install --python .venv-neural/bin/python -r scripts/neural/requirements.txt
     .venv-neural/bin/python scripts/neural/convert_hypir.py
 
 Options: --base DIR / --lora FILE to use already downloaded weights; --out PATH; --check (compare Core ML with PyTorch).
@@ -153,7 +160,7 @@ def main():
                     minimum_deployment_target=ct.target.macOS14, compute_units=ct.ComputeUnit.CPU_AND_GPU)
     ml.short_description = "HYPIR-SD2 one-step restoration (512x512 sRGB tile), for Denoise Neural Detail"
     ml.user_defined_metadata.update({"prompt": PROMPT, "model_t": str(MODEL_T), "tile": str(TILE),
-                                     "source": "https://github.com/XPixelGroup/HYPIR (Apache-2.0), SD 2.1 base"})
+                                     "source": "https://github.com/XPixelGroup/HYPIR (HYPIR licence: non-commercial), SD 2.1 base (CreativeML Open RAIL++-M)"})
     print(f"converted in {time.time() - t0:.0f}s")
     os.makedirs(os.path.dirname(a.out), exist_ok=True)
     ml.save(a.out)

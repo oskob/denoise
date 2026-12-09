@@ -218,7 +218,17 @@ final class AppModel {
     var neuralProgress: Double = 0
     var neuralStatus = ""
     @ObservationIgnored private let neuralToken = Latest()
-    var neuralInstalled: Bool { NeuralDetail.isInstalled }
+    var neuralInstalled = NeuralDetail.isInstalled
+    // model setup (download / install from a file)
+    var modelSheet = false
+    var modelBusy = false
+    /// Download / install progress 0...1; nil while a step without progress runs.
+    var modelProgress: Double?
+    var modelStatus = ""
+    /// The build can be cancelled until it installs; installing from a file cannot.
+    var modelCancellable = false
+    @ObservationIgnored private var modelBuilder: NeuralModelBuilder?
+    @ObservationIgnored private let modelToken = Latest()
     /// Blend amount actually applied to image `i` (0 when off or not generated).
     func neuralBlend(for i: Int) -> (Plane, Float)? {
         guard neuralEnabled, neuralAmount > 0.001, let n = neuralLayers[i] else { return nil }
@@ -884,6 +894,108 @@ final class AppModel {
         neuralToken.invalidate()
         neuralBusy = false
         neuralStatus = ""
+    }
+
+    // MARK: - Model setup
+
+    /// Builds the model here from HYPIR's own published weights (see `NeuralModelBuilder`) and installs it.
+    func buildModel() {
+        guard !modelBusy else { return }
+        guard let (script, req) = NeuralModelBuilder.findScripts() else {
+            modelStatus = "The model builder (convert_hypir.py) is missing from the app."
+            return
+        }
+        if let free = NeuralModelInstaller.freeBytes(at: NeuralModelBuilder.workFolder), free < NeuralModelBuilder.requiredFreeBytes {
+            modelStatus = "Not enough free disk space: building the model needs about \(Self.gb(NeuralModelBuilder.requiredFreeBytes)) for a while (\(Self.gb(free)) free)."
+            return
+        }
+        let gen = modelToken.next()
+        let token = modelToken
+        modelBusy = true
+        modelCancellable = true
+        modelProgress = nil
+        modelStatus = "Starting…"
+        let b = NeuralModelBuilder(script: script, requirements: req) { st in
+            DispatchQueue.main.async {
+                guard token.isCurrent(gen) else { return }
+                self.modelStatus = st.text
+                self.modelProgress = st.progress
+                if st.text.hasPrefix("Step 4") { self.modelCancellable = false }
+            }
+        }
+        modelBuilder = b
+        Thread.detachNewThread {
+            var failure: Error?
+            do { try b.run() } catch { failure = error }
+            DispatchQueue.main.async {
+                guard token.isCurrent(gen) else { return }
+                self.modelBuilder = nil
+                self.finishModelSetup(failure)
+            }
+        }
+    }
+
+    private func finishModelSetup(_ failure: Error?) {
+        modelBusy = false
+        modelCancellable = false
+        modelProgress = nil
+        neuralInstalled = NeuralDetail.isInstalled
+        if let failure {
+            modelStatus = failure is CancellationError ? "" : failure.localizedDescription
+        } else {
+            modelStatus = ""
+            if neuralInstalled { modelSheet = false }
+        }
+    }
+
+    func chooseModelFile() {
+        guard !modelBusy else { return }
+        let p = NSOpenPanel()
+        p.title = "Choose the Neural Detail model"
+        p.message = "A converted model: HYPIR-SD2.mlpackage (from scripts/neural/convert_hypir.py), a .mlmodelc, or a .zip holding one"
+        p.canChooseFiles = true
+        p.canChooseDirectories = false
+        p.treatsFilePackagesAsDirectories = false
+        p.allowedContentTypes = []
+        p.allowsOtherFileTypes = true
+        guard p.runModal() == .OK, let url = p.url else { return }
+        installModel(from: url, gen: modelToken.next())
+    }
+
+    private func installModel(from url: URL, gen: Int) {
+        let token = modelToken
+        modelBusy = true
+        modelCancellable = false
+        modelProgress = nil
+        modelStatus = "Installing…"
+        Thread.detachNewThread {
+            var failure: Error?
+            do {
+                try NeuralModelInstaller.install(from: url) { s in
+                    DispatchQueue.main.async { if token.isCurrent(gen) { self.modelStatus = s } }
+                }
+            } catch { failure = error }
+            DispatchQueue.main.async { self.finishModelSetup(failure) }
+        }
+    }
+
+    func cancelModelSetup() {
+        guard modelCancellable, let b = modelBuilder else { return }
+        modelCancellable = false
+        modelStatus = "Cancelling…"
+        b.cancel()   // run() then throws CancellationError, deletes its files and finishModelSetup clears the state
+    }
+
+    func removeModel() {
+        cancelNeural()
+        do { try NeuralModelInstaller.remove() } catch { modelStatus = error.localizedDescription }
+        neuralInstalled = NeuralDetail.isInstalled
+    }
+
+    static func gb(_ b: Int64) -> String {
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        return f.string(fromByteCount: b)
     }
 
     func discardNeural() {

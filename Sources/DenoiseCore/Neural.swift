@@ -30,7 +30,7 @@ public enum NeuralDetail {
             .appendingPathComponent("Denoise/Models", isDirectory: true)
     }
     public static var packageURL: URL { modelsFolder.appendingPathComponent(modelName + ".mlpackage") }
-    static var compiledURL: URL { modelsFolder.appendingPathComponent(modelName + ".mlmodelc") }
+    public static var compiledURL: URL { modelsFolder.appendingPathComponent(modelName + ".mlmodelc") }
 
     /// The converted model is present (compiled or not).
     public static var isInstalled: Bool {
@@ -39,6 +39,12 @@ public enum NeuralDetail {
 
     nonisolated(unsafe) private static var loaded: MLModel?
     private static let loadLock = NSLock()
+
+    /// Forgets the loaded model (before it is replaced or removed).
+    static func unload() {
+        loadLock.lock(); defer { loadLock.unlock() }
+        loaded = nil
+    }
 
     /// Loads the model, compiling the .mlpackage once (kept next to it as .mlmodelc).
     public static func model() throws -> MLModel {
@@ -52,7 +58,7 @@ public enum NeuralDetail {
             try fm.moveItem(at: tmp, to: compiledURL)
         }
         guard fm.fileExists(atPath: compiledURL.path) else {
-            throw DenoiseError.video("The Neural Detail model is not installed. Run scripts/neural/convert_hypir.py (see README).")
+            throw DenoiseError.video("The Neural Detail model is not installed. Set it up in the app (Neural Detail → Set Up AI Model), or run scripts/neural/convert_hypir.py (see README).")
         }
         let cfg = MLModelConfiguration()
         cfg.computeUnits = .cpuAndGPU

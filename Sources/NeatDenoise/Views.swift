@@ -56,6 +56,7 @@ struct ContentView: View {
         .sheet(isPresented: Binding(get: { model.exporting }, set: { _ in })) {
             ExportSheet(model: model)
         }
+        .sheet(isPresented: $model.modelSheet) { ModelSetupSheet(model: model) }
         .alert("Notice", isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })) {
             Button("OK") { model.errorMessage = nil }
         } message: { Text(model.errorMessage ?? "") }
@@ -119,7 +120,7 @@ An extra, optional step for photos: an AI model (a one-step diffusion restorer, 
 • **The detail is generated, not measured.** It is plausible, not proof. Check faces and text at 100%.
 • Export (bottom of the panel) either bakes it in or writes it as a separate layer. Baked into a 16-bit TIFF it is blended into the image; baked into a DNG it becomes brightness per sensor pixel, so white balance and tone stay editable in your raw editor. The separate layer (<name>_ai_detail.tif) goes on top in Photoshop with blend mode Linear Light.
 
-The model is installed once with scripts/neural/convert_hypir.py (see the README).
+The model (about 1.7 GB) is set up once with **Set Up AI Model…**: built on this Mac from HYPIR's own published weights, or from a file you already have. HYPIR's licence allows non-commercial use only.
 """
     static let rawData = """
 Denoises the RAW file's sensor data **before** it is turned into a colour image (demosaicing).
@@ -590,10 +591,16 @@ struct NeuralPanel: View {
                 HelpButton(title: "Neural Detail", text: HelpText.neural)
                 Spacer()
                 if ready { Toggle("", isOn: $model.neuralEnabled).toggleStyle(.switch).controlSize(.mini).help("Blend the neural detail in") }
+                if model.neuralInstalled {
+                    Button { model.modelSheet = true } label: { Image(systemName: "shippingbox").foregroundStyle(.secondary) }
+                        .buttonStyle(.plain).help("AI model: where it is, licences, remove")
+                }
             }
             if !model.neuralInstalled {
-                Text("The model is not installed. Run scripts/neural/convert_hypir.py once (≈3.4 GB download, then about a minute); it installs into ~/Library/Application Support/Denoise/Models.")
+                Text("Off: the AI model is not installed (about \(AppModel.gb(NeuralModelInstaller.installedBytes)), runs on this Mac).")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Button { model.modelSheet = true } label: { Label("Set Up AI Model…", systemImage: "arrow.down.circle") }
+                    .help("Download HYPIR's published weights and build the model on this Mac, or choose a model file you already have")
             } else if model.neuralBusy {
                 ProgressView(value: model.neuralProgress).controlSize(.small)
                 HStack {
@@ -619,6 +626,134 @@ struct NeuralPanel: View {
                     Text(model.neuralStatus).font(.caption).foregroundStyle(.secondary)
                 }
             }
+        }
+        .onAppear { model.neuralInstalled = NeuralDetail.isInstalled }
+    }
+}
+
+/// Download / install / remove the Neural Detail model.
+struct ModelSetupSheet: View {
+    @Bindable var model: AppModel
+    private let labelWidth: CGFloat = 92
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            // header
+            HStack(alignment: .top, spacing: 14) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 26, weight: .medium))
+                    .foregroundStyle(.tint)
+                    .frame(width: 44, height: 44)
+                    .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(model.neuralInstalled ? "AI Model" : "Set Up the AI Model").font(.title3.weight(.semibold))
+                    Text("Neural Detail uses **HYPIR**, a one-step image restorer built on Stable Diffusion 2.1, converted to Core ML. It runs entirely on this Mac: no image leaves it.")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            // facts
+            VStack(alignment: .leading, spacing: 10) {
+                if !model.neuralInstalled {
+                    row("Download") {
+                        Text("\(AppModel.gb(NeuralModelBuilder.weightBytes)) of weights from Hugging Face, plus Python and PyTorch (about 1\u{00A0}GB, removed after building)")
+                        Text("lxq007/HYPIR (the HYPIR authors) and sd2-community (Stable Diffusion 2.1 base)")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    row("Free space") { Text("About \(AppModel.gb(NeuralModelBuilder.requiredFreeBytes)) while building, \(AppModel.gb(NeuralModelInstaller.installedBytes)) afterwards") }
+                } else {
+                    row("Size") { Text(AppModel.gb(NeuralModelInstaller.installedBytes)) }
+                }
+                row("Location") {
+                    HStack(spacing: 8) {
+                        Text("~/Library/Application Support/Denoise/Models")
+                            .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                        Spacer(minLength: 8)
+                        Button("Show in Finder") {
+                            let f = NeuralDetail.modelsFolder
+                            try? FileManager.default.createDirectory(at: f, withIntermediateDirectories: true)
+                            NSWorkspace.shared.activateFileViewerSelecting([model.neuralInstalled ? NeuralDetail.compiledURL : f])
+                        }.controlSize(.small)
+                    }
+                }
+                row("Licences") {
+                    HStack(spacing: 6) {
+                        Link("HYPIR", destination: NeuralModelInstaller.licenceHYPIR)
+                        Text("non-commercial use only").foregroundStyle(.secondary)
+                        Text("·").foregroundStyle(.tertiary)
+                        Link("Stable Diffusion 2.1", destination: NeuralModelInstaller.licenceSD)
+                        Text("Open RAIL++-M").foregroundStyle(.secondary)
+                    }
+                    .lineLimit(1)
+                }
+            }
+            .font(.callout)
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+
+            if !model.neuralInstalled {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text("HYPIR's licence allows **non-commercial use only**: no processing of images for sale and no commercial products or services (for those, contact SupPixel). Building the model means accepting both licences.")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .font(.callout)
+                .padding(14)
+                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+
+                Text("**Download & Build** gets the original weights from [huggingface.co/lxq007/HYPIR](https://huggingface.co/lxq007/HYPIR) and [huggingface.co/sd2-community/stable-diffusion-2-1-base](https://huggingface.co/sd2-community/stable-diffusion-2-1-base), converts them on this Mac (about 10 minutes, depending on the connection), installs the model and deletes everything else. Already have a converted model? **Choose File…** takes a .mlpackage, a .mlmodelc or a .zip holding one.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if model.modelBusy || !model.modelStatus.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    if model.modelBusy {
+                        if let p = model.modelProgress { ProgressView(value: p) } else { ProgressView().progressViewStyle(.linear) }
+                    }
+                    if !model.modelStatus.isEmpty {
+                        Text(model.modelStatus).font(.callout).foregroundStyle(model.modelBusy ? Color.secondary : Color.orange)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    }
+                }
+            }
+
+            HStack(spacing: 10) {
+                if model.neuralInstalled {
+                    Button("Remove Model", role: .destructive) { model.removeModel() }
+                    Spacer()
+                    Button("Done") { model.modelSheet = false }.keyboardShortcut(.defaultAction)
+                } else if model.modelBusy {
+                    Spacer()
+                    Button("Cancel") { model.cancelModelSetup() }.disabled(!model.modelCancellable)
+                } else {
+                    Button("Close") { model.modelSheet = false }.keyboardShortcut(.cancelAction)
+                    Spacer()
+                    Button("Choose File…") { model.chooseModelFile() }
+                    Button("Download & Build") { model.buildModel() }.keyboardShortcut(.defaultAction)
+                }
+            }
+            .controlSize(.large)
+        }
+        .padding(24)
+        .frame(width: 600)
+        .interactiveDismissDisabled(model.modelBusy)
+    }
+
+    /// Label on the left (on the first line's baseline), content filling the rest of the width.
+    private func row<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 14) {
+            Text(title).foregroundStyle(.secondary)
+                .frame(width: labelWidth, alignment: .leading)
+            VStack(alignment: .leading, spacing: 3) { content() }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }

@@ -198,12 +198,22 @@ opacity 100 % = Blend 1.0.
 In a DNG the detail comes out about 20–30 % weaker than in a TIFF (the raw editor's demosaicing softens the finest band)
 and none is added in clipped highlights. It runs on the Mac (Core ML, GPU); nothing is uploaded.
 
-* **Model:** [HYPIR-SD2](https://github.com/XPixelGroup/HYPIR) (XPixelGroup, Apache-2.0), a one-step diffusion
+* **Model:** [HYPIR-SD2](https://github.com/XPixelGroup/HYPIR) (XPixelGroup / SupPixel; its licence allows non-commercial use only and does not allow redistributing the weights, so the model is not shipped with Denoise), a one-step diffusion
   restorer: Stable Diffusion 2.1 base with a LoRA, run once at a fixed timestep. It is general-purpose (no training on your
   camera). `scripts/neural/convert_hypir.py` merges the LoRA, bakes in a fixed prompt and the timestep, and converts
   encode → one UNet step → decode into one Core ML model (512×512 tiles, FP16, about 1.7 GB) in
   `~/Library/Application Support/Denoise/Models`. Setup instructions are at the top of the script (about 3.4 GB of weights
-  to download, then about a minute to convert). Core ML and PyTorch outputs differ by 0.0005 on average (0.025 at most).
+  to download, then about a minute to convert). Without the model the AI section is off and shows **Set Up AI Model…**.
+  **Download & Build** does all of it in one go (`NeuralInstall.swift`): it takes `uv` from the PATH or downloads a
+  pinned release (checked by SHA-256), sets up a private Python 3.12 with the pinned packages of
+  `scripts/neural/requirements.txt`, runs the script (weights from Hugging Face: `lxq007/HYPIR`, the location HYPIR's
+  README gives, and the `sd2-community` mirror of SD 2.1 base), compiles and checks the model, replaces the installed
+  one and deletes the rest (Python, PyTorch, weights) from `~/Library/Caches/Denoise/ModelBuild`. A failed build keeps
+  that folder and its `build.log`, so a retry skips what is already downloaded. Denoise does not host the model.
+  **Choose File…** takes a converted `.mlpackage`, a `.mlmodelc` or a `.zip` holding one, checks its interface (input
+  `image`, output `restored`, 1×3×512×512) and installs it. From the command line: `dncli model build`,
+  `dncli model install <file>`, `dncli model remove`. Licence texts:
+  `scripts/neural/licenses/`. Core ML and PyTorch outputs differ by 0.0005 on average (0.025 at most).
 * **It must run on the denoised image.** Fed the noisy image at ISO 4000 it fails (keeps the grain, loses the eye);
   fed the classical result it brings back iris, lashes, hair and spectacle hinges.
 * **Only fine detail is kept** (`Neural.swift`), from the model's luminance. Used as is, the model also changes tone and
@@ -270,3 +280,11 @@ demosaic-like correlated grain, low-frequency chroma blotches, and gamma. Y/U/V 
 * Interlaced material is processed as progressive.
 * No dust and scratches or flicker filters.
 * Neural Detail is for stills only (a frame-by-frame diffusion model would flicker in video).
+
+## Licence
+
+Denoise is released into the public domain under [The Unlicense](LICENSE): do anything you like with it. Exceptions,
+which keep their own licences: LibRaw (`Sources/CLibRaw/LibRaw`, LGPL 2.1 or CDDL 1.0), `scripts/neural/convert_hypir.py`
+(derived from HYPIR's code: HYPIR licence, non-commercial use only) and the Neural Detail model built from HYPIR's weights
+(HYPIR licence, non-commercial use only, and CreativeML Open RAIL++-M for Stable Diffusion 2.1). See [LICENSE](LICENSE)
+and `scripts/neural/licenses/`.

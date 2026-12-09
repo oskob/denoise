@@ -147,6 +147,29 @@ do {
         exit(1)
     }
     switch cmd {
+    case "model":   // dncli model build  |  dncli model install HYPIR-SD2.mlpackage|.zip|.mlmodelc  |  dncli model remove  |  dncli model status
+        switch args.dropFirst().first {
+        case "install":
+            guard args.count > 2 else { print("usage: dncli model install <file>"); exit(1) }
+            let t = Date()
+            try NeuralModelInstaller.install(from: URL(fileURLWithPath: args[2])) { print($0) }
+            print(String(format: "installed: %@ (%.0f s)", NeuralDetail.compiledURL.path, Date().timeIntervalSince(t)))
+        case "build":   // download HYPIR's published weights, convert, install (as the app's Download & Build)
+            guard let (script, req) = NeuralModelBuilder.findScripts() else { print("convert_hypir.py not found"); exit(1) }
+            let t = Date()
+            var last = ""
+            let b = NeuralModelBuilder(script: script, requirements: req) { st in
+                let line = st.progress.map { String(format: "%@ (%.0f%%)", st.text, $0 * 100) } ?? st.text
+                if line != last { print(String(format: "[%4.0f s] ", Date().timeIntervalSince(t)) + line); last = line }
+            }
+            try b.run()
+            print(String(format: "installed: %@ (%.0f s)", NeuralDetail.compiledURL.path, Date().timeIntervalSince(t)))
+        case "remove":
+            try NeuralModelInstaller.remove()
+            print("removed")
+        default:
+            print(NeuralDetail.isInstalled ? "installed: \(NeuralDetail.modelsFolder.path)" : "not installed")
+        }
     case "info":
         for path in args.dropFirst() {
             let src = try open(path)

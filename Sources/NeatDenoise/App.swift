@@ -16,6 +16,7 @@ struct NeatDenoiseApp: App {
                     let env = ProcessInfo.processInfo.environment
                     if let path = env["DENOISE_OPEN"] { model.open(url: URL(fileURLWithPath: path)) }
                     if let demo = env["DENOISE_DEMO"] { model.runDemo(demo) }
+                    if env["DENOISE_MODEL_SHEET"] != nil { model.modelSheet = true }
                 }
         }
         .defaultSize(width: 1500, height: 950)

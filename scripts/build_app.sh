@@ -12,6 +12,8 @@ cp "$BIN/NeatDenoise" "$APP/Contents/MacOS/Denoise"
 cp "$BIN/dncli" build/dncli
 # app icon (regenerate with: swiftc -O scripts/make_icon.swift -o build/mkicon, then iconutil; see README)
 [ -f Resources/AppIcon.icns ] && cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+# Neural Detail model builder (run by the app to build the model from HYPIR's published weights)
+cp scripts/neural/convert_hypir.py scripts/neural/requirements.txt "$APP/Contents/Resources/"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
